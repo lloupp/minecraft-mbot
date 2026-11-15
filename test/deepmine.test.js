@@ -132,3 +132,49 @@ test('degrau inalcançável: desiste do caminho após o prazo e não fica preso'
   assert.match(result.reason, /chegar ao degrau/)
   assert.equal(stopped, 4)
 })
+
+test('cercado de líquido: o pathfinder acha a descida e a escada continua', async () => {
+  // Lava sob todos os degraus e nas laterais: sem degrau nem passo lateral possível.
+  const blocks = {}
+  for (const [x, z] of [[11, -6], [9, -6], [10, -5], [10, -7]]) { blocks[`${x},63,${z}`] = 'lava'; blocks[`${x},62,${z}`] = 'lava' }
+  const bot = fakeBot({ at: { x: 10.5, y: 64, z: -5.5 }, blocks })
+  let pathDown = 0
+  bot.pathfinder.goto = async (goal) => {
+    if (goal.constructor.name === 'GoalY') { pathDown++; bot.entity.position = { x: 30.5, y: goal.y, z: 30.5 }; return }
+    bot.entity.position = { x: goal.x + 0.5, y: goal.y, z: goal.z + 0.5 }
+  }
+  const result = await deepmine.digStair(bot, { steps: 2, stepTimeoutMs: 5 })
+  assert.equal(pathDown, 1)
+  assert.equal(result.ok, true)
+  assert.equal(result.steps, 2)
+})
+
+test('escada usa a picareta mais barata na pedra e guarda a de ferro para o minério', () => {
+  const items = [{ name: 'iron_pickaxe', type: 794 }, { name: 'stone_pickaxe', type: 789 }]
+  const bot = { inventory: { items: () => items } }
+  const stone = { name: 'stone', material: 'mineable/pickaxe', canHarvest: () => true }
+  const diamond = { name: 'diamond_ore', material: 'mineable/pickaxe', canHarvest: (t) => t === 794 }
+  const dirt = { name: 'dirt', material: 'mineable/shovel', canHarvest: () => true }
+  assert.equal(deepmine.cheapestPickaxe(bot, stone).name, 'stone_pickaxe')
+  assert.equal(deepmine.cheapestPickaxe(bot, diamond).name, 'iron_pickaxe')
+  assert.equal(deepmine.cheapestPickaxe(bot, dirt), null)
+})
+
+test('mochila quase cheia: joga fora pedra comum e guarda um pacote de pedregulho', async () => {
+  const items = [
+    { name: 'granite', count: 35 }, { name: 'cobblestone', count: 64 }, { name: 'cobblestone', count: 40 },
+    { name: 'diamond', count: 11 }, { name: 'iron_pickaxe', count: 1 }, { name: 'calcite', count: 6 }
+  ]
+  const tossed = []
+  const bot = {
+    inventory: { items: () => items.filter((i) => !tossed.includes(i)), emptySlotCount: () => 1 },
+    tossStack: async (item) => { tossed.push(item) }
+  }
+  assert.equal(await deepmine.dropJunk(bot), 3)
+  assert.deepEqual(tossed.map((i) => `${i.name}:${i.count}`), ['granite:35', 'cobblestone:40', 'calcite:6'])
+})
+
+test('com espaço na mochila não joga nada fora', async () => {
+  const bot = { inventory: { items: () => [{ name: 'granite', count: 64 }], emptySlotCount: () => 20 }, tossStack: async () => { throw new Error('não deveria') } }
+  assert.equal(await deepmine.dropJunk(bot), 0)
+})

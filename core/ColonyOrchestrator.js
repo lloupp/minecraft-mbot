@@ -25,6 +25,9 @@ class ColonyOrchestrator {
     this.intervalMs = intervalMs
     this.stockMaxAgeMs = stockMaxAgeMs
     this.logger = logger
+    // Modo automático: só liga quando base, estoque e planejador existem
+    // (`!colonia auto` ou restore do savedState). Ligar no construtor faria o
+    // tick tentar despejar o inventário do jogador no baú.
     this.auto = false
     this.timer = null
     this.autoBackoff = new Map()

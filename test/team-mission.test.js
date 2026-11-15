@@ -273,3 +273,112 @@ test('ferro, cobre e ouro contam o bruto e o lingote', () => {
   assert.deepEqual(itemsFor('coal'), ['coal'])
   assert.deepEqual(itemsFor('qualquer'), ['qualquer'])
 })
+
+// ---------- madeira para as picaretas ----------
+function woodWorker({ nearby = false, atBase = true, home = { x: 0, y: 64, z: 0 } } = {}) {
+  const items = []
+  const worker = workerWith(items)
+  const calls = []
+  worker.homeProvider = () => home
+  let surfaced = false
+  worker.gatherBlocks = async (resource, n) => {
+    calls.push(`gather:${resource}:${surfaced ? 'base' : 'aqui'}`)
+    if (nearby || (surfaced && atBase)) items.push({ name: 'acacia_log', count: n })
+    return { ok: true }
+  }
+  worker.returnHome = async () => { calls.push('subir'); surfaced = true; return { ok: true } }
+  return { worker, calls, items }
+}
+
+test('madeira por perto: corta ali mesmo, sem subir', async () => {
+  const { worker, calls } = woodWorker({ nearby: true })
+  assert.equal(await worker.fetchWood(() => false), true)
+  assert.deepEqual(calls, ['gather:madeira:aqui'])
+})
+
+test('sem madeira no subsolo: sobe até a base e corta lá', async () => {
+  const { worker, calls } = woodWorker({ nearby: false, atBase: true })
+  assert.equal(await worker.fetchWood(() => false), true)
+  assert.deepEqual(calls, ['gather:madeira:aqui', 'subir', 'gather:madeira:base'])
+})
+
+test('já tem gravetos: não sai para buscar madeira', async () => {
+  const { worker, calls, items } = woodWorker()
+  items.push({ name: 'stick', count: 2 })
+  assert.equal(await worker.fetchWood(() => false), true)
+  assert.deepEqual(calls, [])
+})
+
+test('sem base definida e sem árvore perto: desiste sem subir', async () => {
+  const { worker, calls } = woodWorker({ nearby: false, home: null })
+  assert.equal(await worker.fetchWood(() => false), false)
+  assert.deepEqual(calls, ['gather:madeira:aqui'])
+})
+
+test('picareta de ferro: sem ferro na mochila nem sai atrás de madeira', async () => {
+  const { worker, calls } = woodWorker()
+  assert.equal(await worker.makeIronPickaxe(() => false), false)
+  assert.deepEqual(calls, [])
+})
+
+test('sem árvore perto da base: vai até o tronco mais próximo que dá para ver', async () => {
+  const { worker, calls, items } = woodWorker({ nearby: false, atBase: false })
+  const { Vec3 } = require('vec3')
+  worker.bot.registry.blocksArray = [{ id: 5, name: 'acacia_log' }]
+  worker.bot.findBlocks = () => [new Vec3(60, 70, 10)]
+  worker.goTo = async (goal) => { calls.push(`ir:${goal.x},${goal.z}`) }
+  const gather = worker.gatherBlocks
+  worker.gatherBlocks = async (resource, n) => {
+    const r = await gather(resource, n)
+    if (calls.some((c) => c.startsWith('ir:'))) items.push({ name: 'acacia_log', count: n })
+    return r
+  }
+  assert.equal(await worker.fetchWood(() => false), true)
+  assert.deepEqual(calls, ['gather:madeira:aqui', 'subir', 'gather:madeira:base', 'ir:60,10', 'gather:madeira:base'])
+})
+
+test('nenhuma árvore à vista nem lembrada: desiste', async () => {
+  const { worker } = woodWorker({ nearby: false, atBase: false })
+  worker.bot.registry.blocksArray = [{ id: 5, name: 'acacia_log' }]
+  worker.bot.findBlocks = () => []
+  assert.equal(await worker.fetchWood(() => false), false)
+})
+
+test('árvore que não deu para alcançar fica de lado na próxima viagem', async () => {
+  const { worker } = woodWorker({ nearby: false, atBase: false })
+  const { Vec3 } = require('vec3')
+  const far = new Vec3(60, 70, 10)
+  const other = new Vec3(-40, 70, 5)
+  worker.bot.registry.blocksArray = [{ id: 5, name: 'acacia_log' }]
+  worker.bot.findBlocks = () => [far, other]
+  const visited = []
+  worker.goTo = async (goal) => { visited.push(`${goal.x},${goal.z}`) }
+  assert.equal(await worker.fetchWood(() => false), false)
+  assert.equal(await worker.fetchWood(() => false), false)
+  assert.deepEqual(visited, ['60,10', '-40,5'])
+})
+
+test('troncos da mesma árvore que falhou também ficam de lado', async () => {
+  const { worker } = woodWorker({ nearby: false, atBase: false })
+  const { Vec3 } = require('vec3')
+  worker.bot.registry.blocksArray = [{ id: 5, name: 'acacia_log' }]
+  worker.bot.findBlocks = () => [new Vec3(-71, 73, -12), new Vec3(-69, 75, -9), new Vec3(-68, 76, -8), new Vec3(-20, 70, 30)]
+  const visited = []
+  worker.goTo = async (goal) => { visited.push(`${goal.x},${goal.z}`) }
+  await worker.fetchWood(() => false)
+  await worker.fetchWood(() => false)
+  assert.deepEqual(visited, ['-71,-12', '-20,30'])
+})
+
+test('família batida pela equipe: quem ainda estava nela é parado', async () => {
+  const t = team()
+  const families = [{ key: 'ferro', label: 'ferro', item: 'raw_iron' }]
+  let release
+  const slowDone = new Promise((resolve) => { release = resolve })
+  let stopped = 0
+  const slow = { name: 'lento', stop: () => { stopped++; release() }, mine: async () => { await slowDone } }
+  const fast = { name: 'rápido', mine: async (family, need) => { t.add(family.item, need) } }
+  const result = await teamMission({ target: 3, families, members: [slow, fast], teamCount: t.count, sleep: noSleep })
+  assert.equal(result.ok, true)
+  assert.equal(stopped, 1)
+})

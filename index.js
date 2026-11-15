@@ -24,6 +24,7 @@ const food = require('./lib/food')
 const { WorldMemory } = require('./lib/world-memory')
 const perception = require('./lib/perception')
 const situation = require('./lib/situation')
+const climb = require('./lib/climb')
 const { detectProfile, configureClient, describeProfile } = require('./lib/serverProfile')
 const { announceLan, motdText } = require('./lib/lan')
 const { CommandRouter } = require('./core/CommandRouter')
@@ -77,6 +78,7 @@ const { RunVerifier } = require('./core/RunVerifier')
 const { startToolApiRuntime } = require('./lib/tool-api-runtime')
 const { describeBot, describeWorkers, ConsoleBuffer } = require('./lib/dashboard-snapshot')
 const { RequestQueue } = require('./core/RequestQueue')
+const { installFatalHandlers } = require('./lib/fatal-errors')
 
 const HOST = CONNECTION.host
 const DEFAULT_PORT = 25565
@@ -215,6 +217,8 @@ async function main() {
   }
   console.log(`[memória] ${memory.items.length} item(ns) carregado(s)`)
   if (savedState.storage) storage.setPosition(savedState.storage)
+  if (savedState.storage) storage.setExtras(savedState.storageExtras)
+  if (savedState.pathFailures) storage.pathFailures.restore(savedState.pathFailures)
   const waypointManager = new WaypointManager(savedState.waypoints)
   // Migra o campo legado uma vez; depois disso o WaypointManager é a fonte canônica.
   waypointManager.restoreLegacyBase(savedState.home, savedState.homeDimension)
@@ -290,6 +294,7 @@ async function main() {
       console.log(`[colônia] ${name} conectado como ${role}`)
     })
     invincibility?.watch(worker, name)
+    // `kicked` é log e o `end` marca desconectado; o BotManager recria pelo roster.
     worker.on('kicked', (reason) => console.log(`[colônia] ${name} expulso:`, reason))
     worker.on('error', (err) => console.log(`[colônia] ${name} erro: ${err.message}`))
     return worker
@@ -299,7 +304,37 @@ async function main() {
   const botManager = new BotManager({
     createBot: createWorker,
     orchestratorName: CONFIG.username,
-    maxBots: maxColonyBots
+    maxBots: maxColonyBots,
+    // Worker que cai não some do mapa: vira estado, métrica e é recriado pelo
+    // roster enquanto o orquestrador estiver vivo (ver core/BotManager.js).
+    autoRestore: process.env.MBOT_WORKER_AUTORESTORE !== '0',
+    onEvent: (type, payload) => {
+      const record = { ...payload, type: `worker_${type}` }
+      console.log(`[colônia] ${type}: ${payload?.name || ''} ${payload?.reason || payload?.error || ''}`.trim())
+      try { getEventLog().log(`worker_${type}`, payload || {}) } catch { /* auditoria não derruba o bot */ }
+      void record
+    }
+  })
+  if (process.env.MBOT_WORKER_AUTORESTORE !== '0') {
+    botManager.startRestore()
+    console.log(`[colônia] restauracao automatica de workers ligada (max ${botManager.maxRestoreAttempts} tentativas)`)
+  }
+
+  // Exceção não capturada / rejeição sem handler vira registro estruturado e
+  // decisão explícita, nunca um processo zumbie ou uma queda silenciosa.
+  installFatalHandlers({
+    log: (record) => {
+      console.error(`[fatal] ${record.source} ${record.kind} -> ${record.action}${record.exitCode ? ` (code ${record.exitCode})` : ''}: ${record.message}`)
+      try { getEventLog().log('fatal_error', record) } catch { /* log já tentado */ }
+    },
+    onClassified: (record) => {
+      if (record.kind !== 'worker' || !record.worker) return
+      // Isola o worker: derruba a conexão dele; o roster o recria com backoff.
+      const worker = botManager.get(record.worker)
+      if (worker?.bot?.quit) {
+        try { worker.bot.quit() } catch { /* conexão já caiu */ }
+      }
+    }
   })
   try {
     toolApiRuntime = await startToolApiRuntime({ botManager })
@@ -339,12 +374,50 @@ async function main() {
   })
   requestQueue.restore(savedState.requests)
   colony.requestQueue = requestQueue
+  // Toda ordem de worker passa pela mesma arbitragem: a fila serializa por
+  // worker, persiste antes de executar e impede dois comandos concorrentes
+  // de interromperem a mesma tarefa.
+  const enqueueTask = async (roles, task) => {
+    const request = await requestQueue.enqueue(roles, task)
+    // O tick do orchestrator também chama dispatch; isto só antecipa a escolha.
+    requestQueue.dispatch().catch(() => {})
+    return request
+  }
   storage.onPositionChanged = () => persistSoon()
   storage.recoverContainer = (client, anchor) => {
     const controller = client.colonyController
     const ownerVersion = controller ? controller.taskVersion : taskId
     return createReplacementChest(client, anchor, () => controller
       ? controller.taskVersion !== ownerVersion : taskId !== ownerVersion)
+  }
+
+  // Baús cheios: quem está guardando faz um baú (pega tábua/tronco do estoque,
+  // senão corta madeira) e o coloca ao lado do último baú.
+  storage.expandContainer = async (client, anchor) => {
+    const controller = client.colonyController
+    const ownerVersion = controller ? controller.taskVersion : taskId
+    const isCancelled = () => controller ? controller.taskVersion !== ownerVersion : taskId !== ownerVersion
+    const hasChest = () => client.inventory.items().some((item) => item.name === 'chest')
+    const wood = () => client.inventory.items()
+      .filter((item) => /_(planks|log|stem)$/.test(item.name))
+      .reduce((sum, item) => sum + item.count * (/_planks$/.test(item.name) ? 1 : 4), 0)
+    if (!hasChest() && wood() < 8) {
+      const gotPlanks = await storage.withdrawFirst(client, ['oak_planks', 'spruce_planks', 'birch_planks', 'jungle_planks', 'acacia_planks', 'dark_oak_planks', 'mangrove_planks', 'cherry_planks'], 8).catch(() => null)
+      if (!gotPlanks) {
+        await storage.withdrawFirst(client, ['oak_log', 'spruce_log', 'birch_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log'], 3).catch(() => null)
+      }
+    }
+    if (!hasChest() && wood() < 8) {
+      console.log(`[estoque] ${client.username} vai cortar madeira para fazer outro baú`)
+      if (controller?.fetchWood) await controller.fetchWood(isCancelled, 3)
+      else await gather.mineBlocks(client, (name) => /_(log|stem)$/.test(name), 3, isCancelled).catch(() => 0)
+    }
+    if (isCancelled()) throw new Error('criação do baú cancelada')
+    // Mesa: o craft acha ou coloca uma (precisa de 2 baús de madeira = 8 tábuas + 4 da mesa se não houver).
+    if (!hasChest()) await craft.craftItem(client, 'chest', 1, isCancelled)
+    if (!hasChest()) throw new Error('não consegui fabricar o baú')
+    await storage.goNear(client, anchor)
+    return createReplacementChest(client, anchor, isCancelled)
   }
 
   // ========== AUDITABILIDADE E RESILIÊNCIA ==========
@@ -374,6 +447,9 @@ async function main() {
           profile: { id: serverProfile.id, version: bot.version || serverProfile.version, server: `${CONFIG.host}:${CONFIG.port}` },
           main: describeBot(bot, { role: 'orquestrador', status: bot.entity ? 'conectado' : 'desconectado', mode, task: taskName, owner: ownerName() || null }),
           workers: describeWorkers(botManager),
+          workerMetrics: botManager.metrics(),
+          pathFailures: storage.pathFailures.summary(),
+          queue: requestQueue.stats(),
           requests: requestQueue.list().slice(-30),
           views: publicViews(webViews),
           logs: consoleBuffer ? consoleBuffer.recent(200) : []
@@ -422,6 +498,7 @@ async function main() {
       home: null,
       homeDimension: null,
       storage: storage.getPosition(),
+      storageExtras: storage.getExtras(),
       auto: colony.auto,
       companionAuto: autonomous,
       waypoints: waypointManager.exportState(),
@@ -429,6 +506,7 @@ async function main() {
       project: projectManager.exportState(),
       animalTargets: colony.animalTargetsSnapshot(),
       requests: requestQueue.list(),
+      pathFailures: storage.pathFailures.snapshot(),
       resumeTask: resumeTaskRecord,
       deliveryChest
     })
@@ -761,12 +839,19 @@ async function main() {
     const z = Math.floor(Number(position.z))
     if (![x, y, z].every(Number.isFinite)) throw new Error('posição inválida')
 
+    // Fundo no subsolo o pathfinder desiste de rotas longas: sobe primeiro.
+    if (climb.needsClimb(bot, y)) {
+      await climb.climbOut(bot, y, { isCancelled, log: console.log })
+      if (isCancelled()) return false
+    }
+    const here = bot.entity?.position
+    const distance = here ? Math.hypot(here.x - x, here.y - y, here.z - z) : 0
     let timer
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => {
         bot.pathfinder.setGoal(null)
         reject(new Error('caminho demorou demais'))
-      }, 60000)
+      }, Math.max(60000, Math.round(distance * 700)))
     })
 
     try {
@@ -947,7 +1032,8 @@ async function main() {
     try {
       const worn = await equipment.equipBestArmor(bot)
       if (worn.length) console.log(`Vesti ${worn.join(', ')}`)
-      const upgrades = equipment.pendingUpgrades(bot)
+      // Com missão de minérios pendente, só picareta: espada gastaria os diamantes da missão.
+      const upgrades = equipment.pendingUpgrades(bot, resumeTaskRecord?.kind === 'minerios' ? ['pickaxe'] : undefined)
       if (upgrades.length && mode === 'seguir') {
         runTask('melhorar equipamento', async (isCancelled) => {
           for (const item of upgrades) {
@@ -1902,7 +1988,7 @@ async function main() {
       if (!normalized) throw new Error(`papel desconhecido: ${role}`)
       if (!colony.controllers(normalized).length) throw new Error(`não há bots com papel ${normalized}`)
       const task = colony.taskFor(normalized, resource, count)
-      const request = await requestQueue.enqueue(normalized, task)
+      const request = await enqueueTask(normalized, task)
       bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: ${resource} x${count}.`)
     } catch (err) {
       bot.chat(`Não consegui distribuir a ordem: ${err.message}`)
@@ -1914,8 +2000,14 @@ async function main() {
       bot.chat('Uso: !todos voltar')
       return
     }
-    const names = await colony.returnAll()
-    bot.chat(names.length ? `Chamando ${names.length} bot(s) de volta para a base.` : 'Não há bots auxiliares.')
+    // Passa pela mesma arbitragem: cancela o que o worker estava fazendo e só
+    // então enfileira o retorno, sem dois comandos disputando o mesmo bot.
+    for (const { worker } of colony.controllers()) worker.bot.colonyController?.cancel?.()
+    const requests = []
+    for (const { worker } of colony.controllers()) {
+      requests.push(await enqueueTask(worker.role, { type: 'voltar' }))
+    }
+    bot.chat(requests.length ? `Chamando ${requests.length} bot(s) de volta para a base (na fila).` : 'Não há bots auxiliares.')
   })
 
   commandRouter.register('construir', async (_context, args) => {
@@ -1926,19 +2018,19 @@ async function main() {
     }
     try {
       if (['casa', 'abrigo'].includes(what)) {
-        const name = await colony.buildHouse()
-        bot.chat(`${name} recebeu a ordem de construir um abrigo 3x3.`)
+        const request = await enqueueTask('construtor', { type: 'construir_casa' })
+        bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: construir um abrigo 3x3.`)
         return
       }
       if (what === 'fazenda') {
-        const name = await colony.buildFarm()
-        bot.chat(`${name} recebeu a ordem de preparar uma fazenda física 5x5.`)
+        const request = await enqueueTask('fazendeiro', { type: 'construir_fazenda', offset: { x: 8, z: 8 } })
+        bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: preparar uma fazenda física 5x5.`)
         return
       }
       if (what === 'mina') {
         const length = parseCount(args[1], 12)
-        const name = await colony.buildMine(length)
-        bot.chat(`${name} recebeu a ordem de abrir uma mina de ${length} blocos.`)
+        const request = await enqueueTask('minerador', { type: 'construir_mina', length })
+        bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: abrir uma mina de ${length} blocos.`)
         return
       }
       if (what === 'curral') {
@@ -1947,8 +2039,8 @@ async function main() {
           bot.chat('Uso: !construir curral <vaca|ovelha|porco|galinha|coelho|cabra|mooshroom|lhama>')
           return
         }
-        const result = await colony.buildAnimalPen(species)
-        bot.chat(`${result.name} recebeu a ordem de construir um curral 7x7 para ${species}.`)
+        const request = await enqueueTask(['construtor', 'fazendeiro'], { type: 'construir_curral', species, offset: null })
+        bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: construir um curral 7x7 para ${species}.`)
         return
       }
       bot.chat('Uso: !construir casa | !construir fazenda | !construir mina [comprimento] | !construir curral [animal] | !construir planta <nome> [aqui]')
@@ -2149,10 +2241,15 @@ async function main() {
       bot.chat(`Não encontrei o local ${locationName}.`)
       return
     }
+    const normalized = String(workerName || '').toLowerCase()
+    const known = botManager.get(normalized)
+    if (!known) {
+      bot.chat(`Não há bot chamado ${workerName}. Use !bots para ver os auxiliares.`)
+      return
+    }
     try {
-      assertWaypointReachable(entry)
-      await colony.sendTo(workerName, entry.position)
-      bot.chat(`${workerName} recebeu a ordem de ir para ${entry.name}.`)
+      const request = await enqueueTask(known.role, { type: 'ir_local', position: { ...entry.position } })
+      bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: ${workerName} vai para ${entry.name}.`)
     } catch (err) {
       bot.chat(`Não consegui enviar ${workerName}: ${err.message}`)
     }
@@ -2173,9 +2270,8 @@ async function main() {
       return
     }
     try {
-      assertWaypointReachable(entry)
-      const result = await colony.exploreAt(entry.position, radius)
-      bot.chat(`${result.name} vai explorar ao redor de ${entry.name} (raio ${result.radius}).`)
+      const request = await enqueueTask('explorador', { type: 'explorar', center: { ...entry.position }, radius })
+      bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: explorar ao redor de ${entry.name} (raio ${radius}).`)
     } catch (err) {
       bot.chat(`Não consegui iniciar a exploração: ${err.message}`)
     }
@@ -2270,8 +2366,8 @@ async function main() {
     }
 
     try {
-      const result = await colony.captureAnimals(species, count)
-      bot.chat(`${result.name} vai levar até ${result.count} ${species} para o curral.`)
+      const request = await enqueueTask('fazendeiro', { type: 'capturar_animais', species, count })
+      bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: levar até ${count} ${species} para o curral.`)
     } catch (err) {
       bot.chat(`Não consegui iniciar a captura: ${err.message}`)
     }
@@ -2288,8 +2384,8 @@ async function main() {
     const farmers = botManager.byRole('fazendeiro')
     if (farmers.length) {
       try {
-        const result = await colony.breedAnimals(species, pairs)
-        bot.chat(`${result.name} vai tentar reproduzir ${pairs} par(es) de ${species}.`)
+        const request = await enqueueTask('fazendeiro', { type: 'reproduzir_animais', species, pairs })
+        bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: reproduzir ${pairs} par(es) de ${species}.`)
       } catch (err) {
         bot.chat(`Não consegui delegar a reprodução: ${err.message}`)
       }
@@ -2324,8 +2420,8 @@ async function main() {
     const farmers = botManager.byRole('fazendeiro')
     if (farmers.length) {
       try {
-        const result = await colony.manageAnimalPopulation(species, target)
-        bot.chat(`${result.name} vai manejar ${species} com meta de ${result.target} animais.`)
+        const request = await enqueueTask('fazendeiro', { type: 'manejar_populacao', species, target })
+        bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: manejar ${species} com meta de ${target} animais.`)
       } catch (err) {
         bot.chat(`Não consegui delegar o manejo: ${err.message}`)
       }
@@ -2371,8 +2467,8 @@ async function main() {
     }
 
     try {
-      const result = await colony.collectAnimalProduct(product, count)
-      bot.chat(`${result.name} recebeu a tarefa de coletar ${product}${product === 'eggs' ? ' disponível' : ` x${result.count}`}.`)
+      const request = await enqueueTask('fazendeiro', { type: 'produto_animal', product, count })
+      bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: coletar ${product}${product === 'eggs' ? ' disponível' : ` x${count}`}.`)
     } catch (err) {
       bot.chat(`Não consegui iniciar a produção animal: ${err.message}`)
     }
@@ -2384,8 +2480,8 @@ async function main() {
 
     if (farmers.length) {
       try {
-        const result = await colony.shearSheep(count)
-        bot.chat(`${result.name} vai tentar tosquiar até ${result.count} ovelha(s).`)
+        const request = await enqueueTask('fazendeiro', { type: 'tosquiar', count })
+        bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: tosquiar até ${count} ovelha(s).`)
       } catch (err) {
         bot.chat(`Não consegui delegar a tosquia: ${err.message}`)
       }
@@ -3005,6 +3101,7 @@ async function main() {
       if (storage.configured()) await storage.summary(bot).catch((err) => console.log(`[minérios] não li o baú: ${err.message}`))
       if (isCancelled()) return
 
+      const mainBadWood = [] // árvores que o principal não conseguiu cortar nesta missão
       const members = () => {
         const list = []
         if (!creative && bot.entity && bot.health > 0) {
@@ -3014,6 +3111,31 @@ async function main() {
             mine: async (family, need, cancel) => {
               const hasIronPick = () => bot.inventory.items().some((item) => ['iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'].includes(item.name))
               if (family.tool === 'iron' && !hasIronPick()) {
+                // Sem madeira (subsolo): sobe até a base; o craft corta as árvores por perto.
+                const hasWood = () => bot.inventory.items().some((i) => /_(log|planks|stem)$/.test(i.name)) || count('stick') >= 2
+                const home = homeProvider()
+                if (!hasWood() && home) {
+                  console.log('[minérios] sem madeira aqui; subindo até a base')
+                  await food.goTo(bot, new goals.GoalNear(Math.floor(home.x), Math.floor(home.y), Math.floor(home.z), 3), 120000).catch((err) => console.log(`[minérios] subir: ${err.message}`))
+                  if (cancel()) return { ok: false, retry: true, reason: 'interrompido' }
+                }
+                // Sem árvore perto da base: vai até o tronco mais próximo à vista (fora de áreas que já falharam).
+                // 6 troncos: gravetos e, sem carvão, combustível da fornalha.
+                const isLog = (name) => /_(log|stem)$/.test(name)
+                if (!hasWood()) await gather.mineBlocks(bot, isLog, 6, cancel).catch(() => 0)
+                if (!hasWood() && !cancel()) {
+                  const logIds = bot.registry.blocksArray.filter((b) => isLog(b.name)).map((b) => b.id)
+                  const isBad = (p) => mainBadWood.some((q) => p.distanceTo(q) <= 8)
+                  const tree = (bot.findBlocks({ matching: logIds, maxDistance: 128, count: 64 }) || []).find((p) => !isBad(p))
+                  if (tree) {
+                    console.log(`[minérios] indo cortar árvore em ${tree.x},${tree.y},${tree.z}`)
+                    await food.goTo(bot, new goals.GoalNear(tree.x, tree.y, tree.z, 3), 120000).catch((err) => console.log(`[minérios] até a árvore: ${err.message}`))
+                    if (!cancel()) await gather.mineBlocks(bot, isLog, 6, cancel).catch(() => 0)
+                    if (!hasWood()) mainBadWood.push(tree)
+                  }
+                  if (cancel()) return { ok: false, retry: true, reason: 'interrompido' }
+                }
+                if (!hasWood()) return { ok: false, retry: true, reason: 'sem madeira para gravetos' }
                 const ingots = () => oreMission.countItem(bot, 'iron_ingot')
                 if (ingots() < 3 && count('raw_iron') > 0) {
                   await craft.smeltItem(bot, 'raw_iron', Math.min(count('raw_iron'), 3 - ingots()), cancel).catch((err) => console.log(`[minérios] fundir ferro: ${err.message}`))
@@ -3032,6 +3154,7 @@ async function main() {
           list.push({
             name: worker.name,
             bot: worker.bot,
+            stop: () => { if (controller.currentTask?.type === 'minerar_fundo') controller.cancel() },
             mine: (family, need) => controller.run({
               type: 'minerar_fundo', blocks: family.blocks, item: family.item, tool: family.tool, count: need
             })
@@ -3060,9 +3183,8 @@ async function main() {
             const items = member.bot?.inventory?.items?.() || []
             const n = (name) => items.filter((i) => i.name === name).reduce((sum, i) => sum + i.count, 0)
             if (['iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'].some((name) => n(name) > 0)) return true
-            // Para fazer uma: 3 de ferro e 2 gravetos (ou madeira para eles). Sem madeira no subsolo não dá.
-            const sticks = n('stick') >= 2 || items.some((i) => /_(log|planks|stem)$/.test(i.name))
-            return n('raw_iron') + n('iron_ingot') >= 3 && sticks
+            // Para fazer uma: 3 de ferro. A madeira dos gravetos o bot busca na superfície se faltar.
+            return n('raw_iron') + n('iron_ingot') >= 3
           },
           log: (text) => console.log(`[minérios] ${text}`),
           onProgress: (family, have) => bot.chat(`${family.label}: ${Math.min(have, target)}/${target}`)
