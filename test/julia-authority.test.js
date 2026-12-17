@@ -371,7 +371,13 @@ test('caça: animal além do alcance de luta (24) é abordado antes de lutar', a
     food: 8, entity: { position: new V(0, 64, 0) }, entities: Object.fromEntries(cows.map((c) => [c.id, c])),
     registry: { blocksByName: {} }, findBlock: () => null,
     nearestEntity: (match) => cows.filter(match)[0] || null,
-    pathfinder: { goto: async (goal) => { goals.push(goal); cows[0].isValid = false }, setGoal: () => {} }
+    inventory: { items: () => [] },
+    // hunt usa setGoal(GoalFollow) + polling (perseguição dinâmica); o mock registra
+    // o objetivo e simula o animal sumindo durante a aproximação, como no jogo real.
+    pathfinder: {
+      goto: async (goal) => { goals.push(goal); cows[0].isValid = false },
+      setGoal: (goal) => { if (goal) { goals.push(goal); cows[0].isValid = false } }
+    }
   }
   assert.equal(await food.gatherFood(bot, () => false), null)    // o alvo sumiu durante a aproximação: sem luta
   assert.equal(goals.length, 1)
