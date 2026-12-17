@@ -39,5 +39,5 @@ test('index.js sem servidor sai com erro claro, sem stack trace em loop', () => 
     timeout: 15000
   })
   assert.equal(result.status, 1)
-  assert.match(result.stderr, /Nenhum servidor Minecraft encontrado/)
+  assert.match(result.stderr, /Nenhum servidor Minecraft respondeu/)
 })

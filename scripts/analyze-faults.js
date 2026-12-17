@@ -39,7 +39,7 @@ const sessions = marks.map((start, index) => {
     expulso: count(body, 'expulso'),
     socket_closed: body.some((line) => line.includes('socketClosed')),
     server_shutdown: body.some((line) => line.includes('server_shutdown')),
-    sem_servidor: body.some((line) => line.includes('Nenhum servidor Minecraft encontrado'))
+    sem_servidor: body.some((line) => line.includes('Nenhum servidor Minecraft respondeu'))
   }
 })
 
