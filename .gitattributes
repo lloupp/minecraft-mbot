@@ -1,0 +1,5 @@
+# Normalização de quebras de linha.
+# O pacote veio de uma máquina Windows: CRLF no working tree fazia centenas de
+# arquivos aparecerem como modificados em `git status` mesmo sem mudança de conteúdo.
+# O repositório guarda LF; no checkout o git converte conforme o sistema operacional.
+* text=auto eol=lf

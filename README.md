@@ -132,13 +132,23 @@ Para funcionalidade completa (movimentação, blocos, inventário), aguarde `min
 |---|---|
 | `!seguir` | Segue o dono (padrão ao entrar) |
 | `!ficar` | Fica parado onde está |
+| `!missao pegar <item> <qtd> [guardar]` | Coleta, confere no inventário e opcionalmente deposita no estoque central |
+| `!missao fabricar <item> <qtd> [guardar]` | Fabrica pela cadeia de produção e confere o resultado |
+| `!missao entregar <item> <qtd> [bau\|mao]` | Entrega no baú combinado ou na mão do dono, confirmando nas duas pontas |
+| `!missao ir <local>` | Vai até um local salvo e confirma a posição |
+| `!missao status` | Lista as últimas missões, estado e etapa |
+| `!missao cancelar <id>` | Cancela uma missão em andamento |
+| `!missao retomar <id>` | Retoma uma missão interrompida após restart |
+| `!cerebro [off\|status]` | Liga o cérebro central: percebe, prioriza resgate/sobrevivência/rotina/progresso e aprende com falhas |
+| `!rotina [off\|status]` | Liga a rotina diária: trabalha de dia, volta para a base ao anoitecer e dorme/abriga à noite |
 | `!minerar <bloco> [qtd]` | Minera blocos próximos, ex.: `!minerar oak_log 5` |
 | `!fabricar <item> [qtd]` | Fabrica o item, coletando madeira/pedra e fazendo a mesa se precisar, ex.: `!fabricar wooden_pickaxe` |
 | `!cozinhar [item] [qtd]` | Sem item: cozinha a comida crua. Com item: usa a fornalha, ex.: `!cozinhar raw_iron` |
 | `!atacar [mob]` | Ataca o monstro mais próximo (ou o mob indicado, ex.: `!atacar zombie`) |
 | `!comer` | Come a melhor comida do inventário |
 | `!comida` | Sai para buscar comida |
-| `!ver` | Descreve o que vê: bloco sob os pés, recursos e mobs por perto |
+| `!ver` | Descreve o que vê: bloco sob os pés, recursos e mobs por perto, com distância e direção |
+| `!ondeestou` / `!onde` | Diz onde está: coordenadas, bioma, ambiente (ar livre, caverna, construção...), luz, perigos e local salvo mais perto |
 | `!cancelar` | Cancela a tarefa e volta a seguir |
 | `!status` / `!pos` | Mostra vida, fome, itens e posição |
 | `!ajuda` | Lista os comandos |
@@ -556,6 +566,24 @@ marcar projeto concluído
 As casas podem usar uma combinação de cobblestone, stone, deepslate, planks e dirt disponíveis no estoque; não é mais necessário ter 23 blocos do mesmo tipo.
 
 
+### Movimento Baritone, papéis do enxame e mapa
+
+Inspirado no [minepilot](https://github.com/lunarjjo/minepilot) e no enxame do
+[JesseRWeigel](https://github.com/JesseRWeigel/mineflayer-chatgpt):
+
+- `lib/baritone-movements.js`: perfis de movimento sobre o pathfinder —
+  `careful` (seguir/fugir: não cava), `surface` (andar natural), `tunnel`
+  (minerador: cavar sai barato) e `bridge` (construtor: colocar andaime sai
+  barato). Custo de cavar/colocar vem daí, como as penalidades do Baritone.
+- `lib/swarm-roles.js`: coleira territorial por papel (explorador 500,
+  guarda 300, minerador 250, resto 100–150 blocos da base; worker ocioso
+  fora da coleira volta sozinho), baú categorizado
+  (`food/wood/fuel/iron/building/tools/other`) e a melhor armadura que o
+  worker já tem vestida automaticamente.
+- Painel (`http://127.0.0.1:3006/dashboard`): mapa 2D do enxame com a
+  posição de todos os bots; clicar no mapa manda o bot principal até lá
+  (`!ir x,z`, aceita coordenadas além de lugares nomeados).
+
 ## Persistência da colônia
 
 Base, estoque, modo automático, quantidade de workers por profissão e projeto atual são salvos localmente em:
@@ -611,6 +639,23 @@ Exemplo de preparação:
 ```
 
 Esse comando é o smoke test E2E disponível para o ambiente real. Ele precisa ser executado no seu mundo porque o GitHub Actions não possui acesso ao servidor LAN da sua máquina.
+
+### Missões em servidor descartável (Python)
+
+`test/test_mission_server.py` sobe um servidor vanilla 1.20.1 oficial em diretório temporário, inicia
+`index.js` com estado isolado, envia `!missao` pelo dashboard e confere o inventário **pelo RCON do
+servidor** — não só pelo relatório do bot. Cobre coleta, cancelamento e retomada após restart.
+
+```bash
+python3 scripts/download-vanilla-server.py --version 1.20.1 --output .cache/vanilla-1.20.1.jar
+MBOT_TEST_SERVER_JAR="$PWD/.cache/vanilla-1.20.1.jar" \
+MBOT_TEST_EULA_ACCEPTED=1 \
+python3 -m unittest discover -s test -p 'test_mission_server.py' -v
+```
+
+Requer Java 17+ (`MBOT_TEST_SERVER_JAVA` aponta outro binário). Sem o JAR ou sem o aceite da EULA,
+os testes são pulados. O job `mission-server-e2e` do CI baixa o JAR com SHA-1 fixado e executa a
+mesma suíte em cada PR. Os logs ficam em `logs/mission-server-e2e/`.
 
 
 ## Roadmap
@@ -758,6 +803,40 @@ Use no chat:
 
 para ver versão, perfil e protocolo atualmente conectados. O `!smoke` também inclui o perfil do servidor nas verificações.
 
+## Missões do dono (`!missao`)
+
+Uma missão é decomposta em um grafo durável (`core/MissionStore.js`) e executada
+nó a nó (`core/MissionRunner.js`). O estado fica em `.data/missions.json`
+(altere com `MBOT_MISSION_FILE`), separado do estado da colônia.
+
+```text
+!missao pegar carvão 32 guardar
+!missao fabricar iron_pickaxe 1
+!missao entregar pao 8 bau
+!missao ir base
+!missao status
+!missao cancelar <id>
+!missao retomar <id>
+```
+
+Regras:
+
+- "Pegar/fabricar N" significa **ter pelo menos N**, não ganhar N: item que já
+  está na mochila conta. "Entregar" exige prova de que o item **saiu** da mochila.
+- Nenhuma missão termina `completed` sem o verificador reler inventário, posição
+  ou contêiner. Aceite de HTTP/chat não conta.
+- Falha de navegação/coleta é classificada (`PATH_TIMEOUT`, `PATH_NO_PATH`,
+  `RESOURCE_NOT_FOUND`, `PROTECTED_AREA` etc.) antes de decidir retry.
+- Reinício converte `running` em `interrupted`; nada é reexecutado
+  automaticamente. Use `!missao retomar <id>`.
+- A missão não dispara o depósito automático do `runTask`: quem entrega é o nó
+  `deposit`/`deliver`, com verificação própria.
+- A arbitragem global com preempção (Fase 1c) ainda não está ligada; uma missão
+  só começa se o principal e os workers estiverem livres.
+
+Telemetria do pathfinder (`noPath`, `timeout`, `stuck`, `dig_error`,
+`place_error`) é registrada por `lib/nav-telemetry.js` em todos os bots.
+
 ## Autonomia do companheiro
 
 Além da automação da colônia, o próprio EduardoBot pode jogar sozinho como companheiro:
@@ -795,6 +874,62 @@ Periodicamente o EduardoBot:
 - mantém combate/fuga como reflexos de maior prioridade.
 
 O estado de `!autonomo` é persistido junto com base, estoque, workers e projetos.
+
+## Cérebro central
+
+`!cerebro` liga uma camada de decisão que arbitra entre segurança, resgate,
+sobrevivência, noite, estoque, rotina, progressão e companhia:
+
+```text
+!cerebro
+!cerebro status
+!cerebro off
+```
+
+Ele é determinístico (sem LLM e sem aleatoriedade na decisão), usa uma rede de
+sensores/drives/ações com inibições e ramos, pausas humanas e backoff, e aparece
+no painel em `brain`. O estado fica persistido: depois de ligado, continua após
+reinícios (`MBOT_BRAIN=1` força autostart em estado novo). Rotina, autonomia e
+cérebro são mutuamente exclusivos. O resgate inclui escada manual segura para
+sair de água/cavernas quando o pathfinder falha. Detalhes em `docs/CEREBRO.md`.
+
+Histórico completo de implementação, bugs e evidências:
+`docs/HISTORICO_IMPLEMENTACAO.md`.
+
+## Rotina diária
+
+`!rotina` liga uma rotina de dia inteiro no bot principal: em vez de perseguir
+metas o tempo todo, ele segue o relógio do jogo.
+
+```text
+!rotina          # liga a rotina (define a base atual se ainda não houver)
+!rotina status   # fase, atividade atual, fome, carga e próxima meta
+!rotina off      # desliga e volta a seguir o dono
+```
+
+| Fase | O que ele faz |
+|---|---|
+| amanhecer | come se estiver com fome e começa o trabalho do dia |
+| manhã/tarde | progressão: comida, madeira, ferramentas, carvão/tochas, ferro e equipamento |
+| tarde distante ou carga cheia | volta para a base |
+| anoitecer | guarda a carga, cozinha comida crua, faz tochas e descansa |
+| noite | dorme se houver cama; sem cama, cava um abrigo e espera amanhecer |
+
+Comportamento natural: pausas curtas entre ações, olhar ao redor quando está à
+toa, fala curta nas transições de fase e caminhada normal (sem teleporte). O
+combate/fuga continua sendo reflexo de maior prioridade: enquanto há ameaça
+perto, a rotina não inicia nada novo.
+
+Regras práticas:
+
+- A rotina não é persistida: reiniciar o bot volta ao padrão `!seguir`.
+- Comandos explícitos como `!ficar`, `!seguir`, `!cancelar` e `!autonomo`
+  desligam a rotina.
+- Sem base definida, `!rotina` tenta definir a posição atual como base. Se não
+  for possível, ele trabalha de dia e improvisa abrigo à noite.
+- Sem baú configurado ele não guarda carga; use `!estoque aqui` antes.
+- `MBOT_ROUTINE_*` não existe de propósito: os limites ficam em
+  `lib/routine.js` e são cobertos por `test/routine.test.js`.
 
 
 ## Locais, navegação e patrulha

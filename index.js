@@ -7,9 +7,13 @@
 // 3. Rode este arquivo: node index.js
 //    A porta LAN e a versão do jogo são detectadas automaticamente.
 
+// Preserve the local project .env and explicit shell overrides.
+const path = require('path')
 const { loadLocalEnv, connectionSettings } = require('./lib/connection-config')
-loadLocalEnv()
+loadLocalEnv(path.join(__dirname, '.env'))
 const CONNECTION = connectionSettings()
+const { canAutomaticDeposit } = require('./lib/idle-deposit')
+const { createReplacementChest } = require('./lib/storage-recovery')
 
 const { execFileSync } = require('child_process')
 const mineflayer = require('mineflayer')
@@ -19,6 +23,8 @@ const { Vec3 } = require('vec3')
 const food = require('./lib/food')
 const { WorldMemory } = require('./lib/world-memory')
 const perception = require('./lib/perception')
+const situation = require('./lib/situation')
+const climb = require('./lib/climb')
 const { detectProfile, configureClient, describeProfile } = require('./lib/serverProfile')
 const { announceLan, motdText } = require('./lib/lan')
 const { CommandRouter } = require('./core/CommandRouter')
@@ -30,9 +36,25 @@ const gather = require('./lib/gather')
 const combat = require('./lib/combat')
 const equipment = require('./lib/equipment')
 const night = require('./lib/night')
+const handover = require('./lib/handover')
+const deepmine = require('./lib/deepmine')
+const farm = require('./lib/farm')
+const oreMission = require('./lib/ore-mission')
+const fear = require('./lib/fear-mode')
+const invincible = require('./lib/invincible')
+const pathGuard = require('./lib/path-guard')
+const { applyBaritoneProfile, profileForRole } = require('./lib/baritone-movements')
+const { categorizeStock } = require('./lib/swarm-roles')
+const unstick = require('./lib/unstick')
+const sleepWatch = require('./lib/sleep-watch')
+const resumeTask = require('./lib/resume-task')
+const bedLib = require('./lib/bed')
 const husbandry = require('./lib/husbandry')
 const animalProducts = require('./lib/animalProducts')
 const { Autonomy } = require('./lib/autonomy')
+const routineLib = require('./lib/routine')
+const { Brain, nudgeAfter } = require('./lib/brain')
+const { SensorCache } = require('./lib/sensor-cache')
 const { loadPlugins, startWebViews } = require('./lib/plugins')
 const { createBot } = require('./lib/botFactory')
 const { WorkerController } = require('./core/WorkerController')
@@ -59,7 +81,16 @@ const { getEventLog } = require('./lib/event-log')
 const { StatusServer } = require('./lib/status-server')
 const { RunVerifier } = require('./core/RunVerifier')
 const { startToolApiRuntime } = require('./lib/tool-api-runtime')
-const { describeBot, describeWorkers, ConsoleBuffer } = require('./lib/dashboard-snapshot')
+const { describeBot, describeWorkers, describeSwarmMap, ConsoleBuffer } = require('./lib/dashboard-snapshot')
+const { RequestQueue } = require('./core/RequestQueue')
+const { installFatalHandlers } = require('./lib/fatal-errors')
+const preflight = require('./lib/preflight')
+const missionSpec = require('./lib/mission-spec')
+const { VERIFIERS } = require('./lib/verifiers')
+const capabilities = require('./core/Capabilities')
+const { MissionStore } = require('./core/MissionStore')
+const { MissionRunner } = require('./core/MissionRunner')
+const { createExecutors } = require('./core/mission-executors')
 
 const HOST = CONNECTION.host
 const DEFAULT_PORT = 25565
@@ -105,7 +136,7 @@ function pingServer(port) {
     const timer = setTimeout(() => resolve(null), 3000)
     ping({ host: HOST, port }, (err, res) => {
       clearTimeout(timer)
-      resolve(err || !res?.version ? null : { port, version: res.version.name, motd: motdText(res.description) })
+      resolve(err || !res?.version ? null : { port, version: res.version.name, motd: motdText(res.description), forgeData: res.forgeData })
     })
   })
 }
@@ -141,6 +172,8 @@ async function main() {
   // ========== CONFIGURAÇÃO ==========
   const requestedVersion = process.env.MINECRAFT_VERSION || server.version
   const serverProfile = detectProfile(requestedVersion)
+  // Necessário para escolher o handshake FML3 correto (Forge 1.20.1).
+  serverProfile.forgeData = server.forgeData
   const CONFIG = {
     host: HOST,
     port: server.port,
@@ -154,6 +187,12 @@ async function main() {
 
   // ========== CRIAÇÃO DO BOT ==========
   const bot = createBot(mineflayer, CONFIG)
+  // MBOT_INVINCIBLE=1: o principal dá efeitos infinitos a si e a cada ajudante ao entrar no mundo.
+  const invincibility = invincible.enabled() ? new invincible.Invincibility({ commander: () => bot }) : null
+  if (invincibility) {
+    console.log('[invencível] ligado: efeitos infinitos para o bot e os ajudantes (precisa de /op)')
+    invincibility.watch(bot, CONFIG.username)
+  }
   configureClient(bot, serverProfile)
 
   // Servidor dedicado neste PC não aparece sozinho em "Jogos em LAN"; o bot anuncia.
@@ -190,6 +229,8 @@ async function main() {
   }
   console.log(`[memória] ${memory.items.length} item(ns) carregado(s)`)
   if (savedState.storage) storage.setPosition(savedState.storage)
+  if (savedState.storage) storage.setExtras(savedState.storageExtras)
+  if (savedState.pathFailures) storage.pathFailures.restore(savedState.pathFailures)
   const waypointManager = new WaypointManager(savedState.waypoints)
   // Migra o campo legado uma vez; depois disso o WaypointManager é a fonte canônica.
   waypointManager.restoreLegacyBase(savedState.home, savedState.homeDimension)
@@ -254,6 +295,7 @@ async function main() {
       ownerProvider: () => ownerEntity(),
       storage,
       production,
+      onStorageConfigured: () => persistSoon(),
       shadow: shadowObservers,
       worldMemory,
       juliaAuthority
@@ -263,6 +305,8 @@ async function main() {
     worker.once('spawn', () => {
       console.log(`[colônia] ${name} conectado como ${role}`)
     })
+    invincibility?.watch(worker, name)
+    // `kicked` é log e o `end` marca desconectado; o BotManager recria pelo roster.
     worker.on('kicked', (reason) => console.log(`[colônia] ${name} expulso:`, reason))
     worker.on('error', (err) => console.log(`[colônia] ${name} erro: ${err.message}`))
     return worker
@@ -272,7 +316,37 @@ async function main() {
   const botManager = new BotManager({
     createBot: createWorker,
     orchestratorName: CONFIG.username,
-    maxBots: maxColonyBots
+    maxBots: maxColonyBots,
+    // Worker que cai não some do mapa: vira estado, métrica e é recriado pelo
+    // roster enquanto o orquestrador estiver vivo (ver core/BotManager.js).
+    autoRestore: process.env.MBOT_WORKER_AUTORESTORE !== '0',
+    onEvent: (type, payload) => {
+      const record = { ...payload, type: `worker_${type}` }
+      console.log(`[colônia] ${type}: ${payload?.name || ''} ${payload?.reason || payload?.error || ''}`.trim())
+      try { getEventLog().log(`worker_${type}`, payload || {}) } catch { /* auditoria não derruba o bot */ }
+      void record
+    }
+  })
+  if (process.env.MBOT_WORKER_AUTORESTORE !== '0') {
+    botManager.startRestore()
+    console.log(`[colônia] restauracao automatica de workers ligada (max ${botManager.maxRestoreAttempts} tentativas)`)
+  }
+
+  // Exceção não capturada / rejeição sem handler vira registro estruturado e
+  // decisão explícita, nunca um processo zumbie ou uma queda silenciosa.
+  installFatalHandlers({
+    log: (record) => {
+      console.error(`[fatal] ${record.source} ${record.kind} -> ${record.action}${record.exitCode ? ` (code ${record.exitCode})` : ''}: ${record.message}`)
+      try { getEventLog().log('fatal_error', record) } catch { /* log já tentado */ }
+    },
+    onClassified: (record) => {
+      if (record.kind !== 'worker' || !record.worker) return
+      // Isola o worker: derruba a conexão dele; o roster o recria com backoff.
+      const worker = botManager.get(record.worker)
+      if (worker?.bot?.quit) {
+        try { worker.bot.quit() } catch { /* conexão já caiu */ }
+      }
+    }
   })
   try {
     toolApiRuntime = await startToolApiRuntime({ botManager })
@@ -298,6 +372,61 @@ async function main() {
     projectManager
   })
   colony.restoreAnimalTargets(savedState.animalTargets)
+  const requestQueue = new RequestQueue({
+    persist: async () => persistState(),
+    candidates: () => colony.controllers().map(({ worker, controller }) => {
+      const version = controller.taskVersion
+      const canStart = () => controller.isIdle() && !controller.currentTask &&
+        controller.taskVersion === version && !colony.autoInFlight.has(worker.name)
+      return {
+        name: worker.name, role: worker.role, idle: canStart(),
+        run: task => controller.run(task, { canStart })
+      }
+    })
+  })
+  requestQueue.restore(savedState.requests)
+  colony.requestQueue = requestQueue
+  // Toda ordem de worker passa pela mesma arbitragem: a fila serializa por
+  // worker, persiste antes de executar e impede dois comandos concorrentes
+  // de interromperem a mesma tarefa.
+  const enqueueTask = async (roles, task) => {
+    const request = await requestQueue.enqueue(roles, task)
+    // O tick do orchestrator também chama dispatch; isto só antecipa a escolha.
+    requestQueue.dispatch().catch(() => {})
+    return request
+  }
+  storage.onPositionChanged = () => persistSoon()
+  storage.recoverContainer = (client, anchor) => {
+    const controller = client.colonyController
+    const ownerVersion = controller ? controller.taskVersion : taskId
+    return createReplacementChest(client, anchor, () => controller
+      ? controller.taskVersion !== ownerVersion : taskId !== ownerVersion)
+  }
+
+  // Baús cheios: quem está guardando faz um baú (pega tábua/tronco do estoque,
+  // senão corta madeira) e o coloca ao lado do último baú.
+  storage.expandContainer = async (client, anchor) => {
+    const controller = client.colonyController
+    const ownerVersion = controller ? controller.taskVersion : taskId
+    const isCancelled = () => controller ? controller.taskVersion !== ownerVersion : taskId !== ownerVersion
+    const hasChest = () => client.inventory.items().some((item) => item.name === 'chest')
+    const wood = () => client.inventory.items()
+      .filter((item) => /_(planks|log|stem)$/.test(item.name))
+      .reduce((sum, item) => sum + item.count * (/_planks$/.test(item.name) ? 1 : 4), 0)
+    // Baú cheio: usa baú/mesa já guardados e pega só a madeira que falta.
+    await storage.ensureChestMaterials(client)
+    if (!hasChest() && wood() < 8) {
+      console.log(`[estoque] ${client.username} vai cortar madeira para fazer outro baú`)
+      if (controller?.fetchWood) await controller.fetchWood(isCancelled, 3)
+      else await gather.mineBlocks(client, (name) => /_(log|stem)$/.test(name), 3, isCancelled).catch(() => 0)
+    }
+    if (isCancelled()) throw new Error('criação do baú cancelada')
+    // Mesa: o craft acha ou coloca uma (precisa de 2 baús de madeira = 8 tábuas + 4 da mesa se não houver).
+    if (!hasChest()) await craft.craftItem(client, 'chest', 1, isCancelled)
+    if (!hasChest()) throw new Error('não consegui fabricar o baú')
+    await storage.goNear(client, anchor)
+    return createReplacementChest(client, anchor, isCancelled)
+  }
 
   // ========== AUDITABILIDADE E RESILIÊNCIA ==========
   const eventLog = getEventLog()
@@ -325,10 +454,29 @@ async function main() {
         snapshot: () => ({
           profile: { id: serverProfile.id, version: bot.version || serverProfile.version, server: `${CONFIG.host}:${CONFIG.port}` },
           main: describeBot(bot, { role: 'orquestrador', status: bot.entity ? 'conectado' : 'desconectado', mode, task: taskName, owner: ownerName() || null }),
+          brain: brainEnabled ? brain.status() : null,
+          ready: Boolean(workMoves && pathGuard.ready(bot)),
           workers: describeWorkers(botManager),
+          map: describeSwarmMap(
+            [describeBot(bot, { role: 'orquestrador' }), ...describeWorkers(botManager)],
+            { base: homeProvider(), chest: storage.getPosition() }
+          ),
+          stashCategories: categorizeStock(storage.cachedStock()),
+          workerMetrics: botManager.metrics(),
+          pathFailures: storage.pathFailures.summary(),
+          queue: requestQueue.stats(),
+          requests: requestQueue.list().slice(-30),
           views: publicViews(webViews),
           logs: consoleBuffer ? consoleBuffer.recent(200) : []
-        })
+        }),
+        command: async ({ text }) => {
+          const actor = OWNER || ownerName() || 'dashboard'
+          if (!bot.entity) throw new Error('o bot ainda não entrou no mundo')
+          console.log(`[painel] comando de ${actor}: ${text}`)
+          eventLog.log('dashboard_command', { command: text, actor })
+          bot.emit('chat', actor, text)
+          return { ok: true, command: text, actor }
+        }
       }
     })
     : null
@@ -365,13 +513,176 @@ async function main() {
       home: null,
       homeDimension: null,
       storage: storage.getPosition(),
+      storageExtras: storage.getExtras(),
       auto: colony.auto,
       companionAuto: autonomous,
+      brain: Boolean(brainEnabled),
+      brainState: brain.exportState(),
       waypoints: waypointManager.exportState(),
       workers: workerRoleCounts(),
       project: projectManager.exportState(),
-      animalTargets: colony.animalTargetsSnapshot()
+      animalTargets: colony.animalTargetsSnapshot(),
+      requests: requestQueue.list(),
+      pathFailures: storage.pathFailures.snapshot(),
+      resumeTask: resumeTaskRecord,
+      deliveryChest
     })
+  }
+
+  // Tarefa do dono interrompida pelo descanso dos jogadores: volta no próximo início.
+  // Baú combinado para entregas; o estado guarda o endereço atual.
+  let deliveryChest = handover.positionOf(savedState.deliveryChest) || { ...handover.DELIVERY_CHEST }
+  let resumeTaskRecord = resumeTask.pending(savedState.resumeTask)
+
+  // Missões: estado próprio em .data/missions.json. Restaura sem executar nada:
+  // o dono decide quando retomar (!missao retomar), como nas outras tarefas.
+  const missionStore = new MissionStore()
+  await missionStore.load()
+  if (missionStore.lastLoadError) {
+    console.log(`[missões] ${missionStore.lastLoadError.message}; arquivo preservado e autosave bloqueado`)
+  }
+  missionStore.prune()
+  const missionRunner = new MissionRunner({
+    store: missionStore,
+    bot,
+    storage,
+    capabilities,
+    executors: createExecutors({
+      bot,
+      storage,
+      production,
+      gather,
+      craft,
+      handover,
+      goals,
+      waypointManager,
+      ownerProvider: () => ownerEntity(),
+      deliveryChestProvider: () => deliveryChest,
+      logger: console
+    }),
+    verifiers: VERIFIERS,
+    eventLog,
+    logger: console,
+    preflight: (node) => preflight.check(bot, {
+      action: node.action,
+      item: node.args?.item,
+      quantity: node.args?.quantity,
+      requiresQuantity: node.args?.quantity != null,
+      requiresStorage: node.action === 'deposit',
+      longTask: node.action === 'move_to',
+      dimension: null
+    }, { storage, registry: bot.registry })
+  })
+
+  const missionShortId = (id) => String(id).slice(0, 8)
+  const missionLine = (mission) => `${missionShortId(mission.id)} ${mission.status} — ${missionSpec.describe(mission.spec)}`
+
+  async function runMission(mission) {
+    bot.chat(`Missão ${missionShortId(mission.id)}: ${missionSpec.describe(mission.spec)}.`)
+    await runTask(`missão ${missionShortId(mission.id)}`, async (isCancelled) => {
+      const result = await missionRunner.run(mission.id, {
+        isCancelled,
+        onProgress: ({ node, status }) => {
+          if (status === 'completed') bot.chat(`[missão ${missionShortId(mission.id)}] ${node?.objective || node?.id || 'etapa'} concluído.`)
+        }
+      })
+      if (result.status === 'completed') bot.chat(`Missão ${missionShortId(mission.id)} concluída.`)
+      else if (result.status === 'cancelled') bot.chat(`Missão ${missionShortId(mission.id)} cancelada.`)
+      else if (result.status === 'interrupted') bot.chat(`Missão ${missionShortId(mission.id)} interrompida; use !missao retomar ${missionShortId(mission.id)}.`)
+      else bot.chat(`Missão ${missionShortId(mission.id)} falhou: ${result.failure?.code || 'erro'}${result.failure?.detail ? ` (${result.failure.detail})` : ''}.`)
+    }, { resume: 'ficar', deposit: false })
+  }
+
+  commandRouter.register('missao', async (_context, args) => {
+    if (!bot.entity || !workMoves || !pathGuard.ready(bot)) { bot.chat('Ainda estou entrando no mundo; tente de novo em instantes.'); return }
+    const action = String(args[0] || '').toLowerCase()
+
+    if (action === 'status') {
+      const missions = missionStore.list().slice(-8).reverse()
+      if (!missions.length) { bot.chat('Nenhuma missão registrada.'); return }
+      for (const mission of missions) bot.chat(missionLine(mission))
+      return
+    }
+
+    if (action === 'cancelar') {
+      const wanted = String(args[1] || '').toLowerCase()
+      const matches = missionStore.list().filter((mission) => mission.id.startsWith(wanted))
+      if (!wanted || matches.length !== 1) { bot.chat(matches.length ? 'Identificador ambíguo.' : 'Uso: !missao cancelar <id>'); return }
+      const mission = matches[0]
+      if (missionRunner.isRunning(mission.id)) {
+        await missionRunner.cancel(mission.id)
+        cancelTask()
+        // cancelTask não restaura o modo; a missão usa 'ficar' como retomada.
+        mode = 'ficar'
+        bot.pathfinder.setGoal(null)
+      } else {
+        await missionRunner.cancel(mission.id)
+      }
+      bot.chat(`Missão ${missionShortId(mission.id)} cancelada.`)
+      return
+    }
+
+    if (action === 'retomar') {
+      const wanted = String(args[1] || '').toLowerCase()
+      const matches = missionStore.list().filter((mission) => mission.id.startsWith(wanted))
+      if (!wanted || matches.length !== 1) { bot.chat(matches.length ? 'Identificador ambíguo.' : 'Uso: !missao retomar <id>'); return }
+      const mission = matches[0]
+      if (!['interrupted', 'paused', 'pending'].includes(mission.status)) { bot.chat(`Missão ${missionShortId(mission.id)} está ${mission.status}.`); return }
+      if (mode === 'tarefa' || taskName) { bot.chat(`Estou ocupado: ${taskName || 'tarefa em andamento'}.`); return }
+      const byId = new Map(mission.graph.map((node) => [node.id, node]))
+      const nodes = mission.graph.map((node) => {
+        if (['running', 'interrupted'].includes(node.status)) return { ...node, status: 'pending' }
+        if (node.status === 'blocked' && (node.dependsOn || []).every((id) => byId.get(id)?.status === 'completed')) {
+          return { ...node, status: 'pending' }
+        }
+        return node
+      })
+      missionStore.update(mission.id, { graph: nodes, status: 'pending', nodeAttempts: {}, recoveryRequired: false })
+      await missionStore.save()
+      missionRunner.resume(mission.id)
+      await runMission(missionStore.get(mission.id))
+      return
+    }
+
+    const parsed = missionSpec.parse(args)
+    if (!parsed.ok) { bot.chat(parsed.error); return }
+    const spec = parsed.spec
+    if (mode === 'tarefa' || taskName) { bot.chat(`Estou ocupado: ${taskName || 'tarefa em andamento'}. Use !missao status.`); return }
+    const active = missionStore.active()
+    if (active.length) { bot.chat(`Já tenho missão ativa (${missionShortId(active[0].id)}). Use !missao status.`); return }
+    if (spec.verb === 'ir' && !waypointManager.get(spec.local)) { bot.chat(`Local desconhecido: ${spec.local}.`); return }
+
+    const pre = preflight.check(bot, {
+      action: spec.verb,
+      item: spec.item,
+      quantity: spec.quantity,
+      requiresQuantity: spec.quantity != null,
+      requiresStorage: spec.delivery === 'chest',
+      longTask: spec.verb === 'ir',
+      dimension: spec.verb === 'ir' ? waypointManager.get(spec.local)?.dimension : null
+    }, { storage, registry: bot.registry })
+    if (!pre.ok) {
+      const blocker = pre.blockers[0]
+      bot.chat(`Não posso começar: ${blocker.detail || blocker.code} (${blocker.code}).`)
+      return
+    }
+
+    let nodes
+    try { nodes = missionSpec.graphForSpec(spec) } catch (err) { bot.chat(`Missão inválida: ${err.message}`); return }
+    const mission = missionStore.create({ spec, graph: nodes })
+    await missionStore.save()
+    await runMission(mission)
+  })
+
+  let resumeAttempts = 0
+  let resumeNextAt = 0
+  function setResumeTask(task) {
+    resumeTaskRecord = resumeTask.record(task)
+    if (!resumeTaskRecord) {
+      resumeAttempts = 0
+      resumeNextAt = 0
+    }
+    persistSoon()
   }
 
   let persistTimer = null
@@ -387,8 +698,168 @@ async function main() {
   colony.start()
   setInterval(() => persistState().catch(() => {}), 15000).unref?.()
 
+  // Ferro na mochila vai para o baú central sem esperar uma meta de autonomia.
+  // Só ferro (minério/bruto/lingote/bloco/nugget); ferramentas e armadura ficam.
+  const IRON_DEPOSIT_NAMES = new Set(['raw_iron', 'iron_ore', 'deepslate_iron_ore', 'iron_ingot', 'iron_block', 'iron_nugget'])
+  let ironDepositBusy = false
+  let lastIronDeposit = 0
+  const ironInInventory = () => bot.inventory.items()
+    .filter((item) => IRON_DEPOSIT_NAMES.has(item.name))
+    .reduce((sum, item) => sum + item.count, 0)
+  async function depositIron() {
+    const counts = {}
+    for (const item of bot.inventory.items()) {
+      if (!IRON_DEPOSIT_NAMES.has(item.name)) continue
+      counts[item.name] = (counts[item.name] || 0) + item.count
+    }
+    if (!Object.keys(counts).length) return {}
+    return storage.depositMany(bot, counts)
+  }
+
+  // Baú de campo: quando o baú central está longe/bloqueado (subsolo), coloca
+  // um baú ao lado do bot e deposita ali. O ferro fica em um baú identificado.
+  async function depositIronInField(counts, isCancelled) {
+    const chestId = bot.registry.blocksByName.chest?.id
+    let chest = chestId ? bot.findBlock({ matching: chestId, maxDistance: 8 }) : null
+    if (!chest) {
+      if (!bot.inventory.items().some((item) => item.name === 'chest')) {
+        await craft.craftItem(bot, 'chest', 1, isCancelled).catch((err) => {
+          console.log(`[ferro] não fabriquei baú: ${err.message}`)
+        })
+      }
+      if (isCancelled() || !bot.inventory.items().some((item) => item.name === 'chest')) {
+        throw new Error('sem baú para o depósito de campo')
+      }
+      const base = bot.entity.position.floored()
+      let placed = null
+      for (let dx = -3; dx <= 3 && !placed; dx++) {
+        for (let dz = -3; dz <= 3 && !placed; dz++) {
+          if (!dx && !dz) continue
+          for (const dy of [0, 1, -1, 2, -2]) {
+            const ground = new Vec3(base.x + dx, base.y + dy - 1, base.z + dz)
+            const position = ground.offset(0, 1, 0)
+            const floor = bot.blockAt(ground)
+            const here = bot.blockAt(position)
+            const above = bot.blockAt(position.offset(0, 1, 0))
+            if (!floor || !here || !above) continue
+            if (floor.boundingBox !== 'block' || /water|lava/.test(floor.name)) continue
+            if (here.boundingBox !== 'empty' || above.boundingBox !== 'empty') continue
+            try {
+              await food.goTo(bot, new goals.GoalNear(position.x, position.y, position.z, 2), 10000).catch(() => {})
+              if (isCancelled()) return { deposited: {}, chest: null }
+              await bot.lookAt(position.offset(0.5, 0.5, 0.5), true)
+              const item = bot.inventory.items().find((entry) => entry.name === 'chest')
+              if (!item) break
+              await bot.equip(item, 'hand')
+              const reference = bot.blockAt(ground)
+              if (!reference) continue
+              await bot.placeBlock(reference, new Vec3(0, 1, 0))
+              placed = bot.blockAt(position)
+              if (placed?.name === 'chest') { chest = placed; break }
+            } catch { /* tenta outro ponto */ }
+          }
+        }
+      }
+    }
+    if (!chest) throw new Error('não achei lugar para o baú de campo')
+    const deposited = {}
+    const container = await bot.openContainer(chest)
+    try {
+      for (const item of bot.inventory.items()) {
+        const limit = counts[item.name]
+        if (!limit) continue
+        const amount = Math.min(item.count, limit)
+        if (amount > 0) {
+          await container.deposit(item.type, null, amount)
+          deposited[item.name] = (deposited[item.name] || 0) + amount
+        }
+      }
+    } finally {
+      try { container.close() } catch {}
+    }
+    console.log(`[ferro] baú de campo em ${chest.position.x}, ${chest.position.y}, ${chest.position.z}`)
+    return { deposited, chest: chest.position }
+  }
+
+  // Lote dedicado: cava ferro, funde o bruto e deposita todo o ferro no baú.
+  async function mineIronBatch(wanted, isCancelled) {
+    if (!storage.configured()) throw new Error('estoque central não configurado')
+    console.log(`[ferro] lote de ${wanted} iniciado`)
+    // Minera onde está e usa baú de campo; não tenta voltar a uma base
+    // bloqueada no subsolo (isso fazia o lote ser cancelado no caminho).
+    const names = ['iron_ore', 'deepslate_iron_ore']
+    const mined = await gather.mineBlocks(bot, (name) => names.includes(name), wanted, isCancelled).catch((err) => {
+      console.log(`[ferro] mineração: ${err.message}`)
+      return 0
+    })
+    if (isCancelled()) return { mined, smelted: 0, deposited: {} }
+    const raw = bot.inventory.items()
+      .filter((item) => item.name === 'raw_iron')
+      .reduce((sum, item) => sum + item.count, 0)
+    let smelted = 0
+    if (raw > 0) {
+      smelted = await craft.smeltItem(bot, 'raw_iron', raw, isCancelled).catch((err) => {
+        console.log(`[ferro] fornalha: ${err.message}`)
+        return 0
+      })
+    }
+    if (isCancelled()) return { mined, smelted, deposited: {} }
+    const counts = {}
+    for (const item of bot.inventory.items()) {
+      if (!IRON_DEPOSIT_NAMES.has(item.name)) continue
+      counts[item.name] = (counts[item.name] || 0) + item.count
+    }
+    if (!Object.keys(counts).length) return { mined, smelted, deposited: {}, chest: null }
+    const central = storage.getPosition()
+    const far = !central || bot.entity.position.distanceTo(new Vec3(central.x, central.y, central.z)) > 12
+    let deposited = {}
+    let chest = null
+    if (far) {
+      const field = await depositIronInField(counts, isCancelled).catch((err) => {
+        console.log(`[ferro] baú de campo falhou: ${err.message}`)
+        return null
+      })
+      if (field) { deposited = field.deposited; chest = field.chest }
+    } else {
+      deposited = await storage.depositMany(bot, counts).catch((err) => {
+        console.log(`[ferro] baú central falhou: ${err.message}`)
+        return {}
+      })
+    }
+    if (!Object.keys(deposited).length) {
+      const field = await depositIronInField(counts, isCancelled).catch((err) => {
+        console.log(`[ferro] baú de campo (reserva) falhou: ${err.message}`)
+        return null
+      })
+      if (field) { deposited = field.deposited; chest = field.chest }
+    }
+    return { mined, smelted, deposited, chest }
+  }
+  setInterval(() => {
+    if (routineEnabled || brainEnabled) return // rotina/cérebro decidem quando guardar
+    if (ironDepositBusy || ironBatchBusy || !bot.entity || !storage.configured() || sheltered || bot.isSleeping) return
+    if (!canAutomaticDeposit({ mode, taskName, pausedFollowing, fleeingUntil, eating, checkingGear, isMoving: Boolean(bot.pathfinder?.isMoving?.()) })) return
+    if (Date.now() - lastIronDeposit < 120000) return
+    if (ironInInventory() < 4) return
+    ironDepositBusy = true
+    lastIronDeposit = Date.now()
+    runTask('guardar ferro', async (isCancelled) => {
+      try {
+        const deposited = await depositIron()
+        const text = Object.entries(deposited).map(([name, quantity]) => `${quantity}x ${name}`).join(', ')
+        if (!isCancelled() && text) {
+          console.log(`[ferro] guardei no baú: ${text}`)
+          bot.chat(`Guardei no baú: ${text}`)
+        }
+      } catch (err) {
+        if (!isCancelled()) console.log(`[ferro] não guardei: ${err.message}`)
+      }
+    }).finally(() => { ironDepositBusy = false })
+  }, 30000).unref?.()
+
   // ========== ESTADO ==========
-  let mode = 'seguir'       // 'seguir' | 'ficar' | 'tarefa'
+  // Override de sessão: permite carregar correções sem iniciar movimento no spawn.
+  let mode = process.env.MBOT_START_MODE === 'ficar' ? 'ficar' : 'seguir' // 'seguir' | 'ficar' | 'tarefa'
   let taskName = null       // descrição da tarefa em andamento
   let eating = false
   let warnedNoFood = false  // já avisou no chat que não acha comida
@@ -401,7 +872,10 @@ async function main() {
   let resolvedOwner = OWNER
   let fightTarget = null     // mob com quem está lutando
   let fightResume = 'seguir' // modo para voltar depois da luta
-  let autonomous = Boolean(savedState.companionAuto) || process.env.MBOT_COMPANION_AUTOSTART === '1'
+  // Persistido: !cerebro continua ligado após reinícios. MBOT_BRAIN=1 força
+  // autostart mesmo em um estado novo.
+  let brainEnabled = Boolean(savedState.brain) || process.env.MBOT_BRAIN === '1'
+  let autonomous = !brainEnabled && (Boolean(savedState.companionAuto) || process.env.MBOT_COMPANION_AUTOSTART === '1')
   let sheltered = false
   let lastNightTry = 0
   let lastGearCheck = 0
@@ -409,7 +883,29 @@ async function main() {
   let patrolActive = false
   let patrolRoute = []
   let patrolVersion = 0
-  const autonomy = new Autonomy(bot)
+  const autonomy = new Autonomy(bot, { storage })
+  // Rotina diária: ligada só por !rotina. O estado de pausa/fase fica em
+  // memória; reiniciar o bot volta ao comportamento normal (!seguir).
+  let routineEnabled = false
+  let routinePauseUntil = 0
+  let routineLastPhase = null
+  let routineLast = null
+  let routineBedCheckAt = 0
+  let routineBedNearby = false
+  let routineBaseBlockedUntil = 0
+  let routineDepositBlockedUntil = 0
+  // Cérebro central: decide entre resgate, sobrevivência, rotina e progresso.
+  // Os reflexos de segurança continuam fora dele.
+  let brainPauseUntil = 0
+  let brainLastAction = null
+  const brain = new Brain()
+  brain.restoreState(savedState.brainState)
+  const brainSensors = new SensorCache({ ttlMs: 1500 })
+  let brainWatchdogAt = 0
+  let brainLastProgress = Date.now()
+  let brainLastMove = Date.now()
+  let brainLastCompleted = 0
+  let brainLastPosition = null
 
   function ownerName() {
     if (resolvedOwner) return resolvedOwner
@@ -527,12 +1023,19 @@ async function main() {
     const z = Math.floor(Number(position.z))
     if (![x, y, z].every(Number.isFinite)) throw new Error('posição inválida')
 
+    // Fundo no subsolo o pathfinder desiste de rotas longas: sobe primeiro.
+    if (climb.needsClimb(bot, y)) {
+      await climb.climbOut(bot, y, { isCancelled, log: console.log })
+      if (isCancelled()) return false
+    }
+    const here = bot.entity?.position
+    const distance = here ? Math.hypot(here.x - x, here.y - y, here.z - z) : 0
     let timer
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => {
         bot.pathfinder.setGoal(null)
         reject(new Error('caminho demorou demais'))
-      }, 60000)
+      }, Math.max(60000, Math.round(distance * 700)))
     })
 
     try {
@@ -540,6 +1043,10 @@ async function main() {
         bot.pathfinder.goto(new goals.GoalNear(x, y, z, radius)),
         timeout
       ])
+      // goto resolve com caminho vazio mesmo sem chegar (bug do pathfinder).
+      const now = bot.entity?.position
+      const left = now ? Math.hypot(now.x - x, now.y - y, now.z - z) : Infinity
+      if (left > radius + 2) throw new Error(`não cheguei ao destino (${Math.round(left)} blocos)`)
       return !isCancelled()
     } finally {
       clearTimeout(timer)
@@ -553,16 +1060,20 @@ async function main() {
   function follow() {
     const owner = ownerEntity()
     if (!owner) return
-    bot.pathfinder.setMovements(followMoves)
+    pathGuard.safeSetMovements(bot, followMoves)
     const distance = memory.preferenciaNumero('seguir.distancia', FOLLOW_DISTANCE, 1, 16)
-    bot.pathfinder.setGoal(new goals.GoalFollow(owner, distance), true)
+    pathGuard.safeSetGoal(bot, new goals.GoalFollow(owner, distance), true)
   }
 
   function cancelTask() {
+    if (taskName && String(taskName).startsWith('resgatar')) {
+      const caller = String(new Error().stack).split('\n')[3]?.trim() || 'desconhecido'
+      console.log(`[resgate] cancelado por ${caller}`)
+    }
     taskId++
     taskName = null
     if (bot.targetDigBlock) bot.stopDigging()
-    bot.pathfinder.setGoal(null)
+    pathGuard.safeStop(bot)
   }
 
   // Foge do agressor (ou do hostil mais próximo); sem ameaça visível, corre para o dono.
@@ -607,18 +1118,39 @@ async function main() {
   }
 
   // Executa uma tarefa longa. `fn` recebe isCancelled() e deve parar quando for true
-  // (fuga, !cancelar, outra tarefa). No fim, volta a seguir o dono (ou a `resume`).
-  async function runTask(name, fn, { resume = 'seguir' } = {}) {
+  // (fuga, !cancelar, outra tarefa). Preserva !ficar, inclusive ao substituir uma
+  // tarefa; só retoma seguir se já seguia ou se o chamador pedir explicitamente.
+  let taskResumeMode = 'seguir'
+  async function runTask(name, fn, { resume = mode === 'tarefa' ? taskResumeMode : mode === 'ficar' ? 'ficar' : 'seguir', autoDeposit = true, deposit = true } = {}) {
+    taskResumeMode = resume
+    if (!workMoves || !pathGuard.ready(bot)) {
+      bot.chat('Ainda estou entrando no mundo; tente de novo em instantes.')
+      return
+    }
     cancelTask()
     const myTask = taskId
     const isCancelled = () => myTask !== taskId
     mode = 'tarefa'
     taskName = name
-    bot.pathfinder.setMovements(workMoves)
+    pathGuard.safeSetMovements(bot, workMoves)
     try {
       await fn(isCancelled)
     } catch (err) {
       if (!isCancelled()) bot.chat(`Não consegui ${name}: ${err.message}`)
+    }
+    if (isCancelled()) return
+    const hasCargo = bot.inventory.items().some((item) => item.count > storage.reserveFor(bot, item))
+    if (autoDeposit && deposit && hasCargo) {
+      try {
+        if (!storage.configured()) await autoStorage(isCancelled)
+        if (!isCancelled() && storage.configured()) {
+          const deposited = await storage.depositCargo(bot)
+          const text = Object.entries(deposited).map(([item, count]) => `${count}x ${item}`).join(', ')
+          if (text) console.log(`[estoque] carga do bot guardada após ${name}: ${text}`)
+        }
+      } catch (err) {
+        console.log(`[estoque] não consegui guardar a carga após ${name}: ${err.message}`)
+      }
     }
     if (isCancelled()) return
     taskName = null
@@ -627,7 +1159,7 @@ async function main() {
     else bot.pathfinder.setGoal(null)
   }
 
-  function autonomyStep() {
+  function autonomyStep({ autoDeposit = true, onResult = null } = {}) {
     const goal = autonomy.next()
     if (!goal) return false
     console.log(`[autônomo] meta: ${goal.name}`)
@@ -636,13 +1168,15 @@ async function main() {
         const result = await goal.run(bot, isCancelled)
         if (isCancelled()) return
         autonomy.succeeded(goal)
+        onResult?.(null)
         if (result) console.log(`[autônomo] ${goal.name}: ${result}`)
       } catch (err) {
         if (isCancelled()) return
         autonomy.failed(goal)
+        onResult?.(err)
         throw err
       }
-    })
+    }, { autoDeposit })
     return true
   }
 
@@ -672,15 +1206,420 @@ async function main() {
     return Boolean(owner) && owner.position.distanceTo(bot.entity.position) <= OWNER_NEAR
   }
 
-  function spendNight() {
+  // ========== ROTINA DIÁRIA ==========
+  // Números que a rotina observa. Nada aqui decide sozinho: a política está em
+  // lib/routine.js e é testada sem servidor.
+  function routineTimeOfDay() {
+    return routineLib.normalizeTimeOfDay(bot.time?.timeOfDay ?? bot.time?.dayTime)
+  }
+
+  function routineCargoCount() {
+    if (!bot.entity) return 0
+    return bot.inventory.items().reduce((sum, item) =>
+      sum + Math.max(0, item.count - storage.reserveFor(bot, item)), 0)
+  }
+
+  function routineBaseInfo() {
+    const entry = waypointOrBase('base')
+    if (!entry) return { known: false, distance: null, entry: null }
+    return {
+      known: true,
+      distance: bot.entity.position.distanceTo(entry.position),
+      entry
+    }
+  }
+
+  function routineLogisticsInfo() {
+    const position = storage.configured() ? storage.getPosition() : null
+    if (!position) return routineBaseInfo()
+    return {
+      known: true,
+      distance: bot.entity.position.distanceTo(position),
+      entry: { position }
+    }
+  }
+
+  function routineHasBed() {
+    if (Date.now() - routineBedCheckAt < 15000) return routineBedNearby
+    routineBedCheckAt = Date.now()
+    try { routineBedNearby = Boolean(night.findBed(bot)) } catch { routineBedNearby = false }
+    return routineBedNearby
+  }
+
+  function routineCount(name) {
+    const item = bot.registry?.itemsByName?.[name]
+    return item ? craft.countItem(bot, item.id) : 0
+  }
+
+  function routineLookAround() {
+    try {
+      const yaw = Math.random() * 2 * Math.PI - Math.PI
+      const pitch = (Math.random() - 0.5) * 0.5
+      bot.look(yaw, pitch, true).catch(() => {})
+    } catch { /* olhar é cosmético */ }
+  }
+
+  function routineWander() {
+    const base = routineBaseInfo()
+    const origin = base.known
+      ? new Vec3(base.entry.position.x, base.entry.position.y, base.entry.position.z)
+      : bot.entity.position.clone()
+    const angle = Math.random() * 2 * Math.PI
+    const radius = 4 + Math.random() * 8
+    const target = origin.offset(Math.cos(angle) * radius, 0, Math.sin(angle) * radius)
+    console.log(`[rotina] rondando até ${Math.round(target.x)}, ${Math.round(target.z)}`)
+    runTask('rondar', async (isCancelled) => {
+      await food.goTo(bot, new goals.GoalXZ(Math.round(target.x), Math.round(target.z)), 30000).catch(() => {})
+      if (!isCancelled()) routineLookAround()
+    }, { resume: 'ficar', autoDeposit: false })
+  }
+
+  function routineReturnBase(onResult = null) {
+    const base = storage.configured() ? routineLogisticsInfo() : routineBaseInfo()
+    if (!base.known) return false
+    const { x, y, z } = base.entry.position
+    console.log(`[rotina] voltando para a base em ${Math.floor(x)}, ${Math.floor(y)}, ${Math.floor(z)}`)
+    runTask('voltar para base', async (isCancelled) => {
+      try {
+        // goToPoint sobe primeiro quando a base está acima (subsolo → superfície).
+        await goToPoint(base.entry.position, isCancelled, 2)
+      } catch (err) {
+        // Sem recuo, o laço escolhia return_base a cada segundo quando o
+        // caminho não existia (visto em jogo: bot no subsolo, base na superfície).
+        if (!isCancelled()) {
+          routineBaseBlockedUntil = Date.now() + 90000
+          console.log(`[rotina] não cheguei à base: ${err.message} (tento em 90s)`)
+          onResult?.(err)
+        }
+        throw err
+      }
+      if (!isCancelled() && routineCargoCount() > 0) {
+        await routineDepositCargo().catch(() => {})
+      }
+      if (!isCancelled()) {
+        routineLookAround()
+        onResult?.(null)
+      }
+    }, { resume: 'ficar', autoDeposit: false })
+    return true
+  }
+
+  // Deposita com recuo próprio: baú cheio não pode virar uma tentativa a cada
+  // tarefa. O chamador decide se a falha interrompe a atividade.
+  async function routineDepositCargo() {
+    if (!storage.configured()) throw new Error('baú do estoque não configurado')
+    let deposited = {}
+    try {
+      deposited = await storage.depositCargo(bot)
+    } catch (err) {
+      routineDepositBlockedUntil = Date.now() + 300000
+      console.log(`[rotina] não guardei a carga: ${err.message} (tento em 5 min)`)
+      throw err
+    }
+    if (!Object.keys(deposited).length && routineCargoCount() > 0) {
+      routineDepositBlockedUntil = Date.now() + 300000
+      console.log('[rotina] baú sem espaço; sigo com a carga por 5 min')
+    }
+    const text = Object.entries(deposited).map(([item, count]) => `${count}x ${item}`).join(', ')
+    if (text) console.log(`[rotina] guardei ${text}`)
+    return deposited
+  }
+
+  function routineDeposit(onResult = null) {
+    runTask('guardar carga', async (isCancelled) => {
+      if (isCancelled()) return
+      try {
+        await routineDepositCargo()
+        onResult?.(null)
+      } catch (err) {
+        onResult?.(err)
+        throw err
+      }
+    }, { resume: 'ficar', autoDeposit: false })
+  }
+
+  function routineCook() {
+    const [raw] = craft.rawFoods(bot)
+    if (!raw) return false
+    runTask('cozinhar', async (isCancelled) => {
+      const done = await craft.smeltItem(bot, raw.name, raw.count, isCancelled)
+      if (done && !isCancelled()) console.log(`[rotina] cozinhei ${done}x ${raw.name}`)
+    }, { resume: 'ficar', autoDeposit: false })
+    return true
+  }
+
+  function routineCraftTorches() {
+    const have = routineCount('torch')
+    if (have >= 16) return false
+    const coal = routineCount('coal') + routineCount('charcoal')
+    const make = Math.min(16 - have, coal * 4)
+    if (make <= 0) return false
+    runTask('fazer tochas', async (isCancelled) => {
+      await craft.craftItem(bot, 'torch', have + make, isCancelled)
+    }, { resume: 'ficar', autoDeposit: false })
+    return true
+  }
+
+  function routineDecisionContext() {
+    return {
+      timeOfDay: routineTimeOfDay(),
+      food: bot.food,
+      health: bot.health,
+      hasFood: food.hasFood(bot),
+      cargo: routineCargoCount(),
+      freeSlots: bot.inventory.emptySlotCount(),
+      storageConfigured: storage.configured(),
+      base: routineLogisticsInfo(),
+      bedNearby: routineHasBed(),
+      workAvailable: Boolean(autonomy.next()),
+      workGoal: autonomy.next()?.name || null,
+      canReturnBase: Date.now() >= routineBaseBlockedUntil,
+      canDeposit: Date.now() >= routineDepositBlockedUntil,
+      rawFood: craft.rawFoods(bot).reduce((sum, item) => sum + item.count, 0),
+      torches: routineCount('torch'),
+      coal: routineCount('coal') + routineCount('charcoal'),
+      threat: brainSensors.read('threat', () => !fear.invulnerable(bot) && Boolean(nearestHostile(FLEE_DISTANCE))),
+      eating
+    }
+  }
+
+  // Executa no máximo uma atividade por vez. Devolve true quando iniciou algo
+  // (ou decidiu esperar de propósito), para o laço principal não sobrepor.
+  function routineStep() {
+    if (!routineEnabled || !bot.entity || mode === 'tarefa') return false
+    if (Date.now() < routinePauseUntil) return false
+
+    const decision = routineLib.decideRoutine({
+      ...routineDecisionContext(),
+      pauseUntil: routinePauseUntil
+    })
+
+    if (decision.phase !== routineLastPhase) {
+      routineLastPhase = decision.phase
+      console.log(`[rotina] fase: ${decision.phaseLabel} (hora ${Math.round(routineTimeOfDay())})`)
+      const line = routineLib.phaseLine(decision.phase)
+      if (line) bot.chat(line)
+    }
+    const changed = !routineLast || routineLast.action !== decision.action || routineLast.reason !== decision.reason
+    routineLast = decision
+    routinePauseUntil = Date.now() + decision.pauseMs
+    if (changed) console.log(`[rotina] ${decision.action}: ${decision.reason}`)
+
+    switch (decision.action) {
+      case 'eat':
+        eatNow()
+        return true
+      case 'sleep':
+      case 'shelter':
+        if (Date.now() - lastNightTry >= NIGHT_RETRY_MS) spendNight()
+        return true
+      case 'return_base':
+        return routineReturnBase()
+      case 'deposit':
+        routineDeposit()
+        return true
+      case 'cook':
+        return routineCook()
+      case 'craft_torches':
+        return routineCraftTorches()
+      case 'work':
+        return autonomyStep({
+          autoDeposit: false,
+          onResult: (err) => err ? brain.failed('work', err) : brain.succeeded('work')
+        })
+      case 'wander':
+        routineWander()
+        return true
+      default:
+        if (Math.random() < 0.25) routineLookAround()
+        return true
+    }
+  }
+
+  function routineStatus() {
+    const phase = routineLib.phaseFor(routineTimeOfDay())
+    const base = routineBaseInfo()
+    const decision = routineLast
+    const next = autonomy.next()
+    const when = decision ? `${decision.action} (${decision.reason})` : 'acordando'
+    return `Rotina ${routineEnabled ? 'ligada' : 'desligada'} | fase ${routineLib.PHASES[phase]} | agora: ${when} | ` +
+      `fome ${bot.food}/20 | mochila ${bot.inventory.emptySlotCount()} slot(s) livre(s) | ` +
+      `base ${base.known ? `${Math.floor(base.distance)}m` : 'não definida'}` +
+      `${next ? ` | próxima meta: ${next.name}` : ''}`
+  }
+
+  function brainInDanger() {
+    const p = bot.entity.position
+    for (const pos of [p, p.offset(0, 1, 0)]) {
+      const block = bot.blockAt(pos)
+      if (block && /(^|_)(lava|fire|magma)(_|$)/.test(block.name)) return true
+    }
+    return false
+  }
+
+  function brainRescue() {
+    const base = routineBaseInfo()
+    const targetY = base.known ? base.entry.position.y : bot.entity.position.y + 48
+    runTask('resgatar: subir para a superfície', async (isCancelled) => {
+      try {
+        const result = await climb.climbOut(bot, targetY, {
+          isCancelled,
+          log: console.log,
+          stepTimeoutMs: 5000,
+          maxStalls: 2,
+          margin: 1,
+          targetXZ: base.known ? { x: base.entry.position.x, z: base.entry.position.z } : null
+        })
+        if (!result.ok && !isCancelled()) {
+          throw new Error(`não consegui subir (fiquei em y=${Math.floor(bot.entity.position.y)}; degraus=${result.steps || 0})`)
+        }
+        if (!isCancelled() && base.known) await goToPoint(base.entry.position, isCancelled, 2)
+        if (!isCancelled()) brain.succeeded('rescue')
+      } catch (err) {
+        if (!isCancelled()) brain.failed('rescue', err)
+        throw err
+      }
+    }, { resume: 'ficar', autoDeposit: false })
+  }
+
+  function brainWatchdog() {
+    const now = Date.now()
+    if (now - brainWatchdogAt < 15000) return false
+    brainWatchdogAt = now
+    const status = brain.status()
+    if (status.completed !== brainLastCompleted) {
+      brainLastCompleted = status.completed
+      brainLastProgress = now
+    }
+    const position = bot.entity.position
+    if (!brainLastPosition || position.distanceTo(brainLastPosition) > 4) {
+      brainLastPosition = position.clone()
+      brainLastMove = now
+    }
+    if (!nudgeAfter(now, brainLastProgress, brainLastMove)) return false
+    console.log('[cérebro] watchdog: sem progresso por 2 min; mudando atividade')
+    brainLastProgress = now
+    brainLastMove = now
+    routineWander()
+    return true
+  }
+
+  function brainStep() {
+    if (!brainEnabled || !bot.entity || mode === 'tarefa' || eating) return false
+    if (Date.now() < brainPauseUntil) return false
+    if (brainWatchdog()) return true
+
+    const context = routineDecisionContext()
+    const routineDecision = routineLib.decideRoutine(context)
+    const base = context.base
+    const decision = brain.decide({
+      health: bot.health,
+      food: bot.food,
+      hasFood: context.hasFood,
+      foodSourceNearby: brainSensors.read('foodSource', () => Boolean(food.findFoodSource(bot))),
+      threat: context.threat,
+      inDanger: brainSensors.read('danger', brainInDanger),
+      inWater: brainSensors.read('water', () => unstick.inWater(bot)),
+      underground: brainSensors.read('underground', () => Boolean(situation.roofAbove(bot, bot.entity.position)) ||
+        Boolean(base.known && base.entry.position.y - bot.entity.position.y > 24)),
+      night: night.isNight(bot),
+      bedNearby: context.bedNearby,
+      botY: bot.entity.position.y,
+      baseY: base.known ? base.entry.position.y : null,
+      base,
+      freeSlots: context.freeSlots,
+      storageConfigured: context.storageConfigured,
+      storageBlocked: !context.canDeposit,
+      workAvailable: context.workAvailable,
+      workGoal: context.workGoal,
+      rawFood: context.rawFood,
+      torches: context.torches,
+      coal: context.coal,
+      ownerNearby: ownerNearby(),
+      routineDecision
+    })
+
+    const changed = brainLastAction !== decision.action
+    brainLastAction = decision.action
+    brain.begin(decision.action)
+    brainPauseUntil = Date.now() + decision.pauseMs
+    if (changed) {
+      console.log(`[cérebro] ${decision.source}/${decision.action}: ${decision.reason}`)
+      eventLog.log('brain_decision', {
+        action: decision.action,
+        branch: decision.branch || null,
+        source: decision.source,
+        confidence: decision.confidence ?? null
+      })
+    }
+
+    switch (decision.action) {
+      case 'rescue':
+        brainRescue()
+        return true
+      case 'eat':
+        eatNow().then((eaten) => eaten ? brain.succeeded('eat') : brain.failed('eat'))
+        return true
+      case 'seek_food':
+        searchFood(true)
+        return true
+      case 'sleep':
+      case 'shelter':
+        if (Date.now() - lastNightTry >= NIGHT_RETRY_MS) {
+          spendNight((err) => err ? brain.failed(decision.action, err) : brain.succeeded(decision.action))
+        }
+        return true
+      case 'return_base':
+        routineReturnBase((err) => err ? brain.failed('return_base', err) : brain.succeeded('return_base'))
+        return true
+      case 'deposit':
+        routineDeposit((err) => err ? brain.failed('deposit', err) : brain.succeeded('deposit'))
+        return true
+      case 'cook':
+        routineCook()
+        return true
+      case 'craft_torches':
+        routineCraftTorches()
+        return true
+      case 'work':
+        return autonomyStep({ autoDeposit: false })
+      case 'follow_owner':
+        if (ownerEntity()) follow()
+        else routineWander()
+        return true
+      case 'wander':
+        routineWander()
+        return true
+      default:
+        // yield_reflex/escape_danger/wait: o reflexo físico ou a pausa cuidam.
+        return true
+    }
+  }
+
+  function brainStatus() {
+    const state = brain.status()
+    const current = state.current
+    return `Cérebro ${brainEnabled ? 'ligado' : 'desligado'} | ` +
+      `${current ? `${current.source}/${current.action}: ${current.reason}` : 'sem decisão'} | ` +
+      `${current?.branch ? `ramo ${current.branch} | ` : ''}` +
+      `falhas ${Object.keys(state.failures).length} | concluídas ${state.completed}`
+  }
+
+  function spendNight(onResult = null) {
     lastNightTry = Date.now()
     runTask('passar a noite', async (isCancelled) => {
-      const how = await night.spendNight(bot, isCancelled, {
-        onShelter: (inside) => { sheltered = inside },
-        say: (text) => bot.chat(text)
-      })
-      if (how && !isCancelled()) {
-        bot.chat(how === 'dormi' ? 'Bom dia! Dormi bem.' : 'Amanheceu, saindo do abrigo.')
+      try {
+        const how = await night.spendNight(bot, isCancelled, {
+          onShelter: (inside) => { sheltered = inside },
+          say: (text) => bot.chat(text)
+        })
+        if (how && !isCancelled()) {
+          bot.chat(how === 'dormi' ? 'Bom dia! Dormi bem.' : 'Amanheceu, saindo do abrigo.')
+          onResult?.(null)
+        }
+      } catch (err) {
+        if (!isCancelled()) onResult?.(err)
+        throw err
       }
     })
   }
@@ -692,7 +1631,8 @@ async function main() {
     try {
       const worn = await equipment.equipBestArmor(bot)
       if (worn.length) console.log(`Vesti ${worn.join(', ')}`)
-      const upgrades = equipment.pendingUpgrades(bot)
+      // Com missão de minérios pendente, só picareta: espada gastaria os diamantes da missão.
+      const upgrades = equipment.pendingUpgrades(bot, resumeTaskRecord?.kind === 'minerios' ? ['pickaxe'] : undefined)
       if (upgrades.length && mode === 'seguir') {
         runTask('melhorar equipamento', async (isCancelled) => {
           for (const item of upgrades) {
@@ -864,7 +1804,36 @@ async function main() {
 
   // ========== EVENTOS ==========
   let restoredWorkers = false
+  let autoSetupTimer = null
+  let autoSetupBusy = false
+  let autoStorageRetryAt = 0
+  let autoProjectRetryAt = 0
+  let autoIronRetryAt = 0
+  let ironBatchBusy = false
   bot.once('spawn', () => { webViews = startWebViews(bot) })
+
+  // Retoma a tarefa interrompida pelo descanso dos jogadores, já acordados.
+  bot.once('spawn', () => {
+    const decision = resumeTask.canResume(resumeTaskRecord, {
+      sleeping: sleepWatch.sleepingOthers(bot, { skip: (name) => Boolean(botManager.get(name)) })
+    })
+    if (!decision.ok) {
+      if (decision.keep) console.log('[retomada] adiada: ainda há jogador dormindo')
+      else if (resumeTaskRecord) setResumeTask(null)
+      return
+    }
+    const task = decision.task
+    setTimeout(() => {
+      if (!bot.entity) return
+      console.log(`[retomada] voltando à tarefa: ${resumeTask.describe(task)}`)
+      bot.chat(`Voltei e vou retomar: ${resumeTask.describe(task)}.`)
+      if (task.kind === 'lapis') startLapis(task.target)
+      else if (task.kind === 'dar') startHandover(task.name, task.amount)
+      else if (task.kind === 'trigo') startWheat(task.target)
+      else if (task.kind === 'pao') startBread(task.breads)
+      else if (task.kind === 'minerios') startOreMission(task.target, task.helpers)
+    }, 5000).unref?.()
+  })
 
   // Contexto dos cenários do painel: só ações já existentes, com o bot real.
   const LOG_BLOCK_IDS = () => Object.values(bot.registry.blocksByName).filter((b) => /_log$/.test(b.name)).map((b) => b.id)
@@ -917,12 +1886,14 @@ async function main() {
     console.log(`Posição: X=${bot.entity.position.x.toFixed(1)}, Y=${bot.entity.position.y.toFixed(1)}, Z=${bot.entity.position.z.toFixed(1)}`)
     console.log(`Modo: ${bot.game?.gameMode ?? 'desconhecido'} | Ping: ${bot.players[bot.username]?.ping ?? 'N/A'}ms`)
     console.log(`Dono: ${ownerName() ?? '(ninguém online)'}`)
+    if (fear.invulnerable(bot)) console.log(`[modo] ${fear.fearless() ? 'sem medo' : bot.game?.gameMode}: sem fuga, sem briga automática e sem abrigo noturno`)
     console.log('\n--- Bot ativo! Digite !ajuda no chat ---\n')
 
     followMoves = new Movements(bot)
-    followMoves.canDig = false          // não quebra construções enquanto segue
-    followMoves.allow1by1towers = false
+    applyBaritoneProfile(followMoves, 'careful') // não quebra construções enquanto segue/foge
     workMoves = new Movements(bot)
+    applyBaritoneProfile(workMoves, profileForRole('explorador')) // superfície (perfil Baritone/MinePilot)
+    console.log('[movimento] perfis baritone: seguir=careful trabalho=surface')
     bot.pathfinder.thinkTimeout = 10000 // caminhos até blocos subterrâneos demoram a calcular
 
     if (!restoredWorkers) {
@@ -961,6 +1932,7 @@ async function main() {
       if (projectManager.isActive()) console.log(`[estado] projeto restaurado: ${projectManager.active.type}`)
       persistSoon()
     }
+    scheduleAutoSetup()
   })
 
   bot.once('health', () => {
@@ -982,7 +1954,8 @@ async function main() {
     }
 
     // Durante a luta, o próprio laço de combate decide quando recuar.
-    if (lastHealth !== null && bot.health < lastHealth && bot.health > 0 && taskName !== 'lutar') {
+    // Sem medo (invulnerável), tomar dano não pode cancelar a tarefa.
+    if (!fear.invulnerable(bot) && lastHealth !== null && bot.health < lastHealth && bot.health > 0 && taskName !== 'lutar') {
       react(lastAttacker)
       lastAttacker = null
     }
@@ -991,7 +1964,11 @@ async function main() {
 
   bot.on('death', () => {
     console.log('O bot morreu.')
+    // Uma tarefa cancelada não finaliza o modo por conta própria. Sem restaurar
+    // aqui, o respawn fica em tarefa/null e a autonomia nunca mais despacha.
+    const resume = mode === 'tarefa' ? taskResumeMode : mode
     cancelTask()
+    mode = autonomous ? 'seguir' : resume
     sheltered = false
     lastHealth = null
     fleeingUntil = 0
@@ -999,14 +1976,22 @@ async function main() {
 
   // Laço principal: termina fugas, foge preventivamente e mantém o bot perto do dono.
   setInterval(() => {
-    if (!bot.entity || !followMoves) return
+    if (!bot.entity || !followMoves || bot.health <= 0) return
     if (fleeingUntil) {
+      // Deixar o pathfinder executar o recuo antes de recalcular outro objetivo.
       if (Date.now() < fleeingUntil) return
+      // O relógio de fuga não é prova de segurança: não retomar coleta perto
+      // do mesmo atirador enquanto ainda estamos sem condições de enfrentá-lo.
+      const threat = nearestHostile(FLEE_DISTANCE)
+      if (threat && combat.decide(bot, threat) === 'fugir') {
+        flee(threat)
+        return
+      }
       fleeingUntil = 0
       if (mode === 'ficar') bot.pathfinder.setGoal(null)
     }
     // Defesa: foge de creepers e reage a hostis que chegam perto.
-    if (taskName !== 'lutar' && !sheltered) {
+    if (!fear.invulnerable(bot) && taskName !== 'lutar' && !sheltered) {
       const creeper = bot.nearestEntity((e) => combat.EXPLOSIVE.has(e.name) &&
         e.position.distanceTo(bot.entity.position) <= CREEPER_RANGE)
       if (creeper) {
@@ -1024,7 +2009,10 @@ async function main() {
 
     // Fome: come se tiver comida; senão, sai para buscar (só quando está livre).
     const needsFood = bot.food <= HUNGRY || (bot.food < 18 && bot.health < 20)
-    if (needsFood && !eating && (mode !== 'tarefa' || bot.food <= 6) && food.hasFood(bot)) {
+    // Com mineflayer-auto-eat ativo ele é o único que come sozinho; aqui só
+    // buscamos comida quando não há nenhuma no inventário.
+    const autoEat = Boolean(bot.autoEat?.enabled)
+    if (!autoEat && needsFood && !eating && (mode !== 'tarefa' || bot.food <= 6) && food.hasFood(bot)) {
       eatNow()
     } else if (bot.food <= HUNGRY && mode === 'seguir' && !food.hasFood(bot) &&
         Date.now() - lastFoodSearch > FOOD_RETRY_MS) {
@@ -1036,9 +2024,11 @@ async function main() {
       if (!warnedNoFood) bot.chat('Estou com fome e não acho comida por perto. Me leve até animais ou plantações, ou me dê comida.')
       warnedNoFood = true
     }
-    if (mode !== 'seguir' || eating) return
+    if ((mode !== 'seguir' && !routineEnabled && !brainEnabled) || eating) return
+    // Tarefa do dono cancelada por combate: volta com espera crescente e limite.
+    if (resumePendingTask()) return
 
-    if (night.isNight(bot) && (autonomous || !ownerNearby()) &&
+    if (!routineEnabled && !brainEnabled && !fear.invulnerable(bot) && night.isNight(bot) && (autonomous || !ownerNearby()) &&
         Date.now() - lastNightTry > NIGHT_RETRY_MS) {
       spendNight()
       return
@@ -1046,7 +2036,17 @@ async function main() {
 
     if (Date.now() - lastGearCheck > GEAR_CHECK_MS) {
       checkGear()
-      if (mode !== 'seguir') return
+      if (mode !== 'seguir' && !routineEnabled && !brainEnabled) return
+    }
+
+    if (brainEnabled) {
+      brainStep()
+      return
+    }
+
+    if (routineEnabled) {
+      routineStep()
+      return
     }
 
     if (autonomous) {
@@ -1082,7 +2082,14 @@ async function main() {
   })
 
   bot.on('error', (err) => {
-    console.error(`Erro de conexão (${err.code || 'desconhecido'}): ${err.message}`)
+    const message = String(err?.message || '')
+    // Servidor modded manda receitas/registros que o protocolo 1.20.1 não
+    // decodifica. O pacote é descartado e o bot segue; não é erro de conexão.
+    if (/Parse error for play\.toClient/.test(message)) {
+      console.warn(`[protocolo] pacote do servidor não decodificado (mod?); seguindo: ${message.slice(0, 160)}`)
+      return
+    }
+    console.error(`Erro de conexão (${err.code || 'desconhecido'}): ${message}`)
     if (err.code === 'ECONNREFUSED') {
       console.error(`Verifique se o mundo está aberto para LAN e se a porta ${CONFIG.port} está correta. Configure outra porta com MINECRAFT_PORT.`)
     }
@@ -1163,7 +2170,7 @@ async function main() {
   function projectStatusLines() {
     const report = colony.demandReport()
     const status = projectManager.status(report)
-    if (!status) return ['Nenhum projeto ativo. Tipos: casa, fazenda, mina, vila, planta <nome>.']
+    if (!status) return ['Nenhum projeto ativo. Tipos: base, casa, fazenda, mina, vila, planta <nome>.']
 
     const actionDone = status.actions.filter((a) => a.status === 'concluido').length
     const actionTotal = status.actions.length
@@ -1218,6 +2225,209 @@ async function main() {
       created.push(...workers.map((worker) => worker.name))
     }
     return created
+  }
+
+  // ========== BOOTSTRAP AUTÔNOMO DA BASE ==========
+  // Sem o dono online, o bot define uma base em céu aberto, cria um baú de
+  // estoque e inicia o projeto "base" (casa + cerca com portão). Só roda de dia,
+  // fora do abrigo, e respeita o limite de jogadores do servidor.
+  function openSky(position) {
+    for (let y = 1; y <= 10; y++) {
+      const block = bot.blockAt(position.offset(0, y, 0))
+      if (!block || block.boundingBox === 'block') return false
+    }
+    return true
+  }
+
+  function setBaseHere() {
+    const position = bot.entity.position.floored()
+    if (!openSky(position)) return false
+    const entry = waypointManager.save('base', position, currentDimension())
+    memory.lembrarLugar('base', dito(bot.username), 'base definida automaticamente')
+    persistSoon()
+    console.log(`[base] definida automaticamente em ${entry.position.x}, ${entry.position.y}, ${entry.position.z}`)
+    bot.chat(`Base definida em X=${entry.position.x}, Y=${entry.position.y}, Z=${entry.position.z}.`)
+    return true
+  }
+
+  async function autoStorage(isCancelled) {
+    try {
+      const block = storage.configureNearest(bot, 8)
+      console.log(`[estoque] usando ${block.name} em ${block.position.x}, ${block.position.y}, ${block.position.z}`)
+      persistSoon()
+      return true
+    } catch { /* sem baú perto: fabrica um */ }
+
+    if (!bot.inventory.items().some((item) => item.name === 'chest')) {
+      await craft.craftItem(bot, 'chest', 1, isCancelled)
+    }
+    if (isCancelled()) return false
+    if (!bot.inventory.items().some((item) => item.name === 'chest')) return false
+
+    const base = homeProvider() || bot.entity.position.floored()
+    // Fica na base (não em cima do futuro baú) para ter alcance e linha de visão.
+    // O bot pode ter ido minerar no subsolo; 60s cobrem a subida e o caminho.
+    const baseVec = new Vec3(base.x, base.y, base.z)
+    if (bot.entity.position.distanceTo(baseVec) > 4) {
+      console.log(`[estoque] voltando à base para colocar o baú (${Math.round(bot.entity.position.distanceTo(baseVec))} blocos)`)
+      await food.goTo(bot, new goals.GoalNear(base.x, base.y, base.z, 1), 60000).catch(() => {})
+    }
+    if (isCancelled()) return false
+    if (bot.entity.position.distanceTo(baseVec) > 6) {
+      console.log(`[estoque] ainda longe da base (${Math.round(bot.entity.position.distanceTo(baseVec))} blocos); tento depois`)
+      return false
+    }
+    const spots = []
+    for (let dx = -5; dx <= 5; dx++) {
+      for (let dz = -5; dz <= 5; dz++) {
+        if (dx === 0 && dz === 0) continue
+        // A casa do projeto fica no quadrante x>=0, z>=0; não coloque o baú lá.
+        if (dx > 0 && dz > 0) continue
+        for (const dy of [0, 1, -1, 2, -2, 3, -3]) {
+          const ground = new Vec3(Math.floor(base.x) + dx, Math.floor(base.y) + dy - 1, Math.floor(base.z) + dz)
+          const position = ground.offset(0, 1, 0)
+          const above = position.offset(0, 1, 0)
+          const floor = bot.blockAt(ground)
+          const here = bot.blockAt(position)
+          const top = bot.blockAt(above)
+          if (!floor || !here || !top) continue
+          if (floor.boundingBox !== 'block' || /water|lava|bubble_column/.test(floor.name)) continue
+          if (here.boundingBox !== 'empty' || top.boundingBox !== 'empty') continue
+          const distance = position.distanceTo(bot.entity.position)
+          if (distance < 1.3 || distance > 5) continue
+          spots.push({ ground, position, dist: distance })
+        }
+      }
+    }
+    spots.sort((a, b) => a.dist - b.dist)
+    console.log(`[estoque] ${spots.length} lugar(es) candidato(s) perto da base`)
+    let lastError = null
+    for (const spot of spots.slice(0, 12)) {
+      if (isCancelled()) return false
+      try {
+        await food.goTo(bot, new goals.GoalNear(spot.position.x, spot.position.y, spot.position.z, 2), 10000).catch(() => {})
+        if (isCancelled()) return false
+        await bot.lookAt(spot.position.offset(0.5, 0.5, 0.5), true)
+        const item = bot.inventory.items().find((entry) => entry.name === 'chest')
+        if (!item) return false
+        await bot.equip(item, 'hand')
+        const reference = bot.blockAt(spot.ground)
+        if (!reference) throw new Error('bloco de apoio do baú não carregado')
+        await bot.placeBlock(reference, new Vec3(0, 1, 0))
+      } catch (err) {
+        lastError = err
+      }
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      const placed = bot.blockAt(spot.position)
+      if (!placed || (placed.name !== 'chest' && placed.name !== 'barrel')) {
+        console.log(`[estoque] tentativa em ${spot.position.x},${spot.position.y},${spot.position.z}: ${placed?.name || 'nada'}`)
+      }
+      if (placed?.name === 'chest' || placed?.name === 'barrel') {
+        storage.setPosition(placed.position)
+        persistSoon()
+        console.log(`[estoque] baú colocado em ${placed.position.x}, ${placed.position.y}, ${placed.position.z}`)
+        bot.chat('Estoque central criado.')
+        return true
+      }
+    }
+    if (lastError) console.log(`[estoque] baú não colocado: ${lastError.message}`)
+    return false
+  }
+
+  async function autoStartProject() {
+    const type = process.env.MBOT_AUTO_PROJECT
+    if (!type || projectManager.isActive()) return false
+    if (!homeProvider() || !storage.configured()) return false
+    // Um projeto automático por tipo: reinícios não constroem outra casa/cerca
+    // por cima da primeira. Para repetir, apague o marcador em .data/.
+    const marker = path.join(__dirname, '.data', `auto-project-${type}.started`)
+    try {
+      if (require('fs').existsSync(marker)) return false
+    } catch { /* sem marcador: segue */ }
+    const created = await ensureProjectWorkers(type)
+    projectManager.start(type)
+    colony.setAuto(true)
+    try {
+      require('fs').mkdirSync(path.dirname(marker), { recursive: true })
+      require('fs').writeFileSync(marker, new Date().toISOString())
+    } catch (err) {
+      console.log(`[projeto] não gravei o marcador: ${err.message}`)
+    }
+    persistSoon()
+    console.log(`[projeto] ${type} iniciado automaticamente (auto=true)${created.length ? `; workers: ${created.join(', ')}` : ''}`)
+    bot.chat(`Projeto ${type} iniciado automaticamente.`)
+    return true
+  }
+
+  async function autoSetupTick() {
+    if (autoSetupBusy || !bot.entity || !bot.time?.isDay || sheltered) return
+    autoSetupBusy = true
+    try {
+      if (!homeProvider()) {
+        setBaseHere()
+        return
+      }
+      if (!storage.configured()) {
+        if (Date.now() < autoStorageRetryAt) return
+        let stored = false
+        await runTask('preparar estoque', async (isCancelled) => {
+          stored = await autoStorage(isCancelled)
+          if (!stored && !isCancelled()) {
+            console.log('[estoque] não achei lugar para o baú; tentando de novo em 60s')
+          }
+        })
+        if (!stored) autoStorageRetryAt = Date.now() + 60000
+        return
+      }
+      if (!projectManager.isActive() && process.env.MBOT_AUTO_PROJECT) {
+        if (Date.now() < autoProjectRetryAt) return
+        try {
+          await autoStartProject()
+        } catch (err) {
+          autoProjectRetryAt = Date.now() + 60000
+          throw err
+        }
+      }
+      // Lote único de ferro para o baú; depois o marcador evita repetir.
+      const ironBatch = Number(process.env.MBOT_AUTO_IRON_BATCH) || 0
+      if (ironBatch > 0 && !ironBatchBusy && Date.now() >= autoIronRetryAt && bot.time.timeOfDay <= 14000) {
+        const marker = path.join(__dirname, '.data', 'auto-iron-batch.done')
+        if (!require('fs').existsSync(marker)) {
+          ironBatchBusy = true
+          let ok = false
+          try {
+            await runTask('minerar ferro para o baú', async (isCancelled) => {
+              const result = await mineIronBatch(Math.min(128, ironBatch), isCancelled)
+              const text = Object.entries(result.deposited || {}).map(([name, quantity]) => `${quantity}x ${name}`).join(', ')
+              if (!isCancelled() && text) {
+                ok = true
+                console.log(`[ferro] lote guardado: ${text}`)
+                const where = result.chest ? ` em ${result.chest.x}, ${result.chest.y}, ${result.chest.z}` : ''
+                bot.chat(`Ferro guardado no baú${where}: ${text}`)
+              }
+            })
+          } finally {
+            ironBatchBusy = false
+          }
+          if (ok) {
+            try { require('fs').writeFileSync(marker, new Date().toISOString()) } catch {}
+          } else {
+            autoIronRetryAt = Date.now() + 120000
+          }
+        }
+      }
+    } catch (err) {
+      console.log(`[auto] ${err.message}`)
+    } finally {
+      autoSetupBusy = false
+    }
+  }
+
+  function scheduleAutoSetup() {
+    if (autoSetupTimer) return
+    if (process.env.MBOT_AUTO_BASE !== '1' && !process.env.MBOT_AUTO_PROJECT) return
+    autoSetupTimer = setInterval(() => { autoSetupTick() }, 5000)
+    autoSetupTimer.unref?.()
   }
 
   // Ponto de origem da planta: onde o dono está (ou o próprio bot, com "aqui").
@@ -1389,8 +2599,12 @@ async function main() {
     const resource = args[1]
     const count = Math.max(1, Number.parseInt(args[2], 10) || 1)
     try {
-      const assignments = await colony.assign(role, resource, count)
-      bot.chat(`Ordem enviada a ${assignments.length} bot(s): ${resource} x${count}.`)
+      const normalized = botManager.normalizeRole(role)
+      if (!normalized) throw new Error(`papel desconhecido: ${role}`)
+      if (!colony.controllers(normalized).length) throw new Error(`não há bots com papel ${normalized}`)
+      const task = colony.taskFor(normalized, resource, count)
+      const request = await enqueueTask(normalized, task)
+      bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: ${resource} x${count}.`)
     } catch (err) {
       bot.chat(`Não consegui distribuir a ordem: ${err.message}`)
     }
@@ -1401,8 +2615,14 @@ async function main() {
       bot.chat('Uso: !todos voltar')
       return
     }
-    const names = await colony.returnAll()
-    bot.chat(names.length ? `Chamando ${names.length} bot(s) de volta para a base.` : 'Não há bots auxiliares.')
+    // Passa pela mesma arbitragem: cancela o que o worker estava fazendo e só
+    // então enfileira o retorno, sem dois comandos disputando o mesmo bot.
+    for (const { worker } of colony.controllers()) worker.bot.colonyController?.cancel?.()
+    const requests = []
+    for (const { worker } of colony.controllers()) {
+      requests.push(await enqueueTask(worker.role, { type: 'voltar' }))
+    }
+    bot.chat(requests.length ? `Chamando ${requests.length} bot(s) de volta para a base (na fila).` : 'Não há bots auxiliares.')
   })
 
   commandRouter.register('construir', async (_context, args) => {
@@ -1413,19 +2633,19 @@ async function main() {
     }
     try {
       if (['casa', 'abrigo'].includes(what)) {
-        const name = await colony.buildHouse()
-        bot.chat(`${name} recebeu a ordem de construir um abrigo 3x3.`)
+        const request = await enqueueTask('construtor', { type: 'construir_casa' })
+        bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: construir um abrigo 3x3.`)
         return
       }
       if (what === 'fazenda') {
-        const name = await colony.buildFarm()
-        bot.chat(`${name} recebeu a ordem de preparar uma fazenda física 5x5.`)
+        const request = await enqueueTask('fazendeiro', { type: 'construir_fazenda', offset: { x: 8, z: 8 } })
+        bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: preparar uma fazenda física 5x5.`)
         return
       }
       if (what === 'mina') {
         const length = parseCount(args[1], 12)
-        const name = await colony.buildMine(length)
-        bot.chat(`${name} recebeu a ordem de abrir uma mina de ${length} blocos.`)
+        const request = await enqueueTask('minerador', { type: 'construir_mina', length })
+        bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: abrir uma mina de ${length} blocos.`)
         return
       }
       if (what === 'curral') {
@@ -1434,8 +2654,8 @@ async function main() {
           bot.chat('Uso: !construir curral <vaca|ovelha|porco|galinha|coelho|cabra|mooshroom|lhama>')
           return
         }
-        const result = await colony.buildAnimalPen(species)
-        bot.chat(`${result.name} recebeu a ordem de construir um curral 7x7 para ${species}.`)
+        const request = await enqueueTask(['construtor', 'fazendeiro'], { type: 'construir_curral', species, offset: null })
+        bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: construir um curral 7x7 para ${species}.`)
         return
       }
       bot.chat('Uso: !construir casa | !construir fazenda | !construir mina [comprimento] | !construir curral [animal] | !construir planta <nome> [aqui]')
@@ -1564,7 +2784,17 @@ async function main() {
       bot.chat('Uso: !ir <local>  ex.: !ir mina')
       return
     }
-    const entry = await resolvePlace(name, context.username)
+    // Coordenadas vindas do mapa do painel: !ir -92,-47 ou !ir -92 64 -47
+    const coords = name.trim().match(/^(-?\d+)\s*[, ]\s*(-?\d+)(?:\s*[, ]\s*(-?\d+))?$/)
+    let entry = null
+    if (coords) {
+      const x = Number(coords[1])
+      const z = Number(coords[3] === undefined ? coords[2] : coords[3])
+      const y = Number(coords[3] === undefined ? bot.entity.position.y : coords[2])
+      entry = { name: `${x},${Math.round(y)},${z}`, position: { x, y: Math.round(y), z } }
+    } else {
+      entry = await resolvePlace(name, context.username)
+    }
     if (!entry) return
     try {
       travelTo(entry)
@@ -1636,10 +2866,15 @@ async function main() {
       bot.chat(`Não encontrei o local ${locationName}.`)
       return
     }
+    const normalized = String(workerName || '').toLowerCase()
+    const known = botManager.get(normalized)
+    if (!known) {
+      bot.chat(`Não há bot chamado ${workerName}. Use !bots para ver os auxiliares.`)
+      return
+    }
     try {
-      assertWaypointReachable(entry)
-      await colony.sendTo(workerName, entry.position)
-      bot.chat(`${workerName} recebeu a ordem de ir para ${entry.name}.`)
+      const request = await enqueueTask(known.role, { type: 'ir_local', position: { ...entry.position } })
+      bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: ${workerName} vai para ${entry.name}.`)
     } catch (err) {
       bot.chat(`Não consegui enviar ${workerName}: ${err.message}`)
     }
@@ -1660,9 +2895,8 @@ async function main() {
       return
     }
     try {
-      assertWaypointReachable(entry)
-      const result = await colony.exploreAt(entry.position, radius)
-      bot.chat(`${result.name} vai explorar ao redor de ${entry.name} (raio ${result.radius}).`)
+      const request = await enqueueTask('explorador', { type: 'explorar', center: { ...entry.position }, radius })
+      bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: explorar ao redor de ${entry.name} (raio ${radius}).`)
     } catch (err) {
       bot.chat(`Não consegui iniciar a exploração: ${err.message}`)
     }
@@ -1757,8 +2991,8 @@ async function main() {
     }
 
     try {
-      const result = await colony.captureAnimals(species, count)
-      bot.chat(`${result.name} vai levar até ${result.count} ${species} para o curral.`)
+      const request = await enqueueTask('fazendeiro', { type: 'capturar_animais', species, count })
+      bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: levar até ${count} ${species} para o curral.`)
     } catch (err) {
       bot.chat(`Não consegui iniciar a captura: ${err.message}`)
     }
@@ -1775,8 +3009,8 @@ async function main() {
     const farmers = botManager.byRole('fazendeiro')
     if (farmers.length) {
       try {
-        const result = await colony.breedAnimals(species, pairs)
-        bot.chat(`${result.name} vai tentar reproduzir ${pairs} par(es) de ${species}.`)
+        const request = await enqueueTask('fazendeiro', { type: 'reproduzir_animais', species, pairs })
+        bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: reproduzir ${pairs} par(es) de ${species}.`)
       } catch (err) {
         bot.chat(`Não consegui delegar a reprodução: ${err.message}`)
       }
@@ -1811,8 +3045,8 @@ async function main() {
     const farmers = botManager.byRole('fazendeiro')
     if (farmers.length) {
       try {
-        const result = await colony.manageAnimalPopulation(species, target)
-        bot.chat(`${result.name} vai manejar ${species} com meta de ${result.target} animais.`)
+        const request = await enqueueTask('fazendeiro', { type: 'manejar_populacao', species, target })
+        bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: manejar ${species} com meta de ${target} animais.`)
       } catch (err) {
         bot.chat(`Não consegui delegar o manejo: ${err.message}`)
       }
@@ -1858,8 +3092,8 @@ async function main() {
     }
 
     try {
-      const result = await colony.collectAnimalProduct(product, count)
-      bot.chat(`${result.name} recebeu a tarefa de coletar ${product}${product === 'eggs' ? ' disponível' : ` x${result.count}`}.`)
+      const request = await enqueueTask('fazendeiro', { type: 'produto_animal', product, count })
+      bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: coletar ${product}${product === 'eggs' ? ' disponível' : ` x${count}`}.`)
     } catch (err) {
       bot.chat(`Não consegui iniciar a produção animal: ${err.message}`)
     }
@@ -1871,8 +3105,8 @@ async function main() {
 
     if (farmers.length) {
       try {
-        const result = await colony.shearSheep(count)
-        bot.chat(`${result.name} vai tentar tosquiar até ${result.count} ovelha(s).`)
+        const request = await enqueueTask('fazendeiro', { type: 'tosquiar', count })
+        bot.chat(`Pedido ${request.id.slice(0, 8)} na fila: tosquiar até ${count} ovelha(s).`)
       } catch (err) {
         bot.chat(`Não consegui delegar a tosquia: ${err.message}`)
       }
@@ -1905,7 +3139,21 @@ async function main() {
     }
   })
 
-  commandRouter.register('tarefas', async () => {
+  commandRouter.register('tarefas', async (_context, args) => {
+    if (args[0] === 'cancelar') {
+      if (!args[1]) { bot.chat('Uso: !tarefas cancelar <id>'); return }
+      try {
+        const request = await requestQueue.cancel(args[1])
+        bot.chat(`Pedido ${request.id.slice(0, 8)} cancelado.`)
+      } catch (err) { bot.chat(`Não consegui cancelar: ${err.message}`) }
+      return
+    }
+    const requests = requestQueue.list().slice(-10)
+    if (requests.length) {
+      for (const request of requests) {
+        bot.chat(`Pedido ${request.id.slice(0, 8)}: ${request.status} ${request.role} ${request.task.resource || request.task.type}${request.worker ? ` (${request.worker})` : ''}`)
+      }
+    }
     const tasks = colony.taskSummary()
     if (!tasks.length) {
       bot.chat('Nenhum bot auxiliar na colônia.')
@@ -2222,8 +3470,509 @@ async function main() {
     }
   })
 
+  // Entrega ao dono: caminha até ele e joga as pilhas no pé.
+  function startHandover(wanted, amountArg, thirdArg) {
+    const name = handover.normalizeItem(wanted)
+    if (!name || !bot.registry.itemsByName[name]) {
+      bot.chat('Uso: !dar <item> [qtd]  ex.: !dar lapis 64')
+      return
+    }
+    const amount = Math.max(1, Math.min(2304, Number.parseInt(amountArg, 10) || 64))
+    // `mao` mantém a entrega direta; sem ele, o destino é o baú combinado.
+    const inHand = ['mao', 'mão', 'hand'].includes(String(thirdArg || '').toLowerCase())
+    setResumeTask({ kind: 'dar', name, amount })
+    runTask(`entregar ${name}`, async (isCancelled) => {
+      if (inHand) {
+        const owner = ownerEntity()
+        if (!owner) {
+          bot.chat('Não vejo você por perto; chegue mais perto que eu entrego na mão.')
+          return
+        }
+        const result = await handover.deliverTo(bot, { owner, name, amount, isCancelled })
+        if (isCancelled()) return
+        setResumeTask(null)
+        if (result.delivered > 0) bot.chat(`Toma ${result.delivered}x ${name}.${result.missing ? ` Faltaram ${result.missing}.` : ''}`)
+        else bot.chat(`Não entreguei ${name}: ${result.reason || 'nada saiu do inventário'}.`)
+        return
+      }
+      // Prepara o baú na mochila antes de sair da base.
+      const readyChest = await handover.prepareChestItem(bot, {
+        withdraw: async (item, count) => (storage.configured() ? storage.withdraw(bot, item, count) : 0),
+        craftItem: craft.craftItem,
+        isCancelled,
+        log: (text) => console.log(text)
+      })
+      if (isCancelled()) return
+      console.log(`[entrega] baú na mochila: ${readyChest ? 'sim' : 'não'}`)
+      bot.chat(`Levando ${amount}x ${name} para o baú em ${deliveryChest.x}, ${deliveryChest.y}, ${deliveryChest.z}.`)
+      const result = await handover.depositAtChest(bot, {
+        position: deliveryChest,
+        name,
+        amount,
+        isCancelled,
+        craftItem: craft.craftItem,
+        withdraw: async (item, count) => (storage.configured() ? storage.withdraw(bot, item, count) : 0),
+        log: (text) => console.log(text)
+      })
+      if (isCancelled()) return
+      setResumeTask(null)
+      if (result.ok) {
+        if (result.created && result.chest) bot.chat(`Coloquei um baú em ${result.chest.x}, ${result.chest.y}, ${result.chest.z}.`)
+        bot.chat(`Guardei ${result.deposited}x ${name} no baú (confirmei no baú).${result.missing ? ` Faltaram ${result.missing}.` : ''}`)
+      } else {
+        bot.chat(`Não entreguei ${name}: ${result.reason || 'nada saiu do inventário'}.`)
+      }
+    }, { resume: 'ficar' })
+  }
+
+  // Lápis fica fundo: desce cavando degraus e confirma pelo item no inventário.
+  function startLapis(amountArg) {
+    const target = Math.max(1, Math.min(64, Number.parseInt(amountArg, 10) || 64))
+    const names = ['lapis_ore', 'deepslate_lapis_ore'].filter((n) => bot.registry.blocksByName[n])
+    if (!names.length) {
+      bot.chat('Este servidor não tem minério de lápis no registro.')
+      return
+    }
+    setResumeTask({ kind: 'lapis', target })
+    runTask('minerar lápis', async (isCancelled) => {
+      if (bot.health < 10) {
+        // Antes de descer: come o que tiver e tenta caçar/colher até recuperar.
+        await eatNow()
+        for (let i = 0; i < 3 && bot.health < 10 && !isCancelled(); i++) {
+          const got = await food.gatherFood(bot, isCancelled).catch(() => null)
+          if (!got) break
+          await eatNow()
+        }
+        if (bot.health < 10) {
+          bot.chat(`Estou com HP ${Math.round(bot.health)}/20; me alimente ou espere eu recuperar antes de descer.`)
+          return
+        }
+      }
+      bot.chat(`Vou descer até achar lápis (meta ${target}).`)
+      const result = await deepmine.mineDeep(bot, { names, item: 'lapis_lazuli', target, isCancelled, floor: -58, maxSteps: 160 })
+      if (isCancelled()) return
+      setResumeTask(null)
+      bot.chat(`Lápis: ${result.item}/${target} (${result.steps} degraus).${result.ok ? '' : ` Parei: ${result.reason}.`}`)
+    })
+  }
+
+  // Sair da água: sobe nadando e busca terra seca ao lado.
+  function startUnstick() {
+    runTask('sair da água', async (isCancelled) => {
+      if (!unstick.inWater(bot)) {
+        bot.chat('Não estou na água.')
+        return
+      }
+      bot.chat('Estou na água; subindo.')
+      const up = await unstick.swimUp(bot, { isCancelled })
+      if (isCancelled()) return
+      const dry = await unstick.stepToDry(bot, {
+        isCancelled,
+        goTo: async (target) => {
+          await food.goTo(bot, new goals.GoalNear(target.x, target.y, target.z, 1), 8000).catch(() => {})
+        }
+      })
+      if (isCancelled()) return
+      console.log(`[sair] ciclos=${up.cycles} terraFirme=${dry.ok}`)
+      bot.chat(dry.ok ? 'Saí da água e estou em terra seca.' : 'Subi, mas ainda tem água em volta.')
+    }, { resume: 'ficar' })
+  }
+
+  // Bolos: baú novo na base; se o servidor recusar o contêiner, derruba no chão.
+  function startCakeFlow() {
+    runTask('guardar bolos', async (isCancelled) => {
+      const cakes = farm.countItem(bot, 'cake')
+      if (cakes <= 0) {
+        bot.chat('Não tenho bolo para guardar.')
+        return
+      }
+      const at = handover.positionOf(bot.entity?.position)
+      const withdraw = async (item, count) => (storage.configured() ? storage.withdraw(bot, item, count) : 0)
+      const made = await handover.createChestAt(bot, at, {
+        craftItem: craft.craftItem,
+        withdraw,
+        isCancelled,
+        log: (text) => console.log(text)
+      })
+      if (isCancelled()) return
+      if (made.block) {
+        const where = handover.positionOf(made.block.position) || at
+        deliveryChest = where
+        persistSoon()
+        console.log(`[bolos] baú novo em ${where.x}, ${where.y}, ${where.z}`)
+        const result = await handover.depositAtChest(bot, {
+          position: where,
+          name: 'cake',
+          amount: cakes,
+          isCancelled,
+          craftItem: craft.craftItem,
+          withdraw,
+          allowCreate: false,
+          log: (text) => console.log(text)
+        })
+        if (isCancelled()) return
+        if (result.ok) {
+          console.log(`[bolos] guardados ${result.deposited} no baú`)
+          bot.chat(`Guardei ${result.deposited} bolos no baú novo.`)
+          return
+        }
+        console.log(`[bolos] depósito recusado: ${result.reason || 'sem motivo'}`)
+      } else {
+        console.log(`[bolos] sem baú: ${made.reason || 'sem motivo'}`)
+      }
+      const remaining = farm.countItem(bot, 'cake')
+      const drop = await handover.dropItems(bot, { name: 'cake', amount: remaining, isCancelled })
+      if (isCancelled()) return
+      console.log(`[bolos] derrubados ${drop.dropped} no chão`)
+      bot.chat(drop.dropped > 0 ? `Derrubei ${drop.dropped} bolos no chão da base.` : 'Não consegui guardar nem derrubar os bolos.')
+    }, { resume: 'ficar' })
+  }
+
+  // Cria o baú de entrega no lugar onde o bot está, quando o ponto fixo não
+  // aceita construção (proteção do servidor).
+  function startMakeDeliveryChest() {
+    runTask('fazer baú de entrega', async (isCancelled) => {
+      const at = handover.positionOf(bot.entity?.position)
+      if (!at) {
+        bot.chat('Não sei onde estou para colocar o baú.')
+        return
+      }
+      const made = await handover.ensureChest(bot, at, {
+        isCancelled,
+        craftItem: craft.craftItem,
+        withdraw: async (item, count) => (storage.configured() ? storage.withdraw(bot, item, count) : 0),
+        log: (text) => console.log(text)
+      })
+      if (isCancelled()) return
+      if (!made.block) {
+        console.log(`[báu] não criei: ${made.reason || 'sem motivo'}`)
+        bot.chat(`Não consegui o baú aqui: ${made.reason || 'sem motivo'}.`)
+        return
+      }
+      const where = handover.positionOf(made.block.position) || at
+      deliveryChest = where
+      persistSoon()
+      console.log(`[báu] entrega definida em ${where.x}, ${where.y}, ${where.z}${made.created ? ' (novo)' : ' (já existia)'}`)
+      bot.chat(`Baú de entrega em ${where.x}, ${where.y}, ${where.z}.${made.created ? ' Criei agora.' : ''}`)
+    }, { resume: 'ficar' })
+  }
+
+  // Guarda no baú central: um item específico ou a carga que não é equipamento.
+  function startStoreInStock(wanted, amountArg) {
+    const name = wanted ? handover.normalizeItem(wanted) : null
+    runTask(name ? `guardar ${name}` : 'guardar carga', async (isCancelled) => {
+      if (!storage.configured()) {
+        bot.chat('Estoque central não configurado; use !estoque aqui.')
+        return
+      }
+      if (name) {
+        const total = farm.countItem(bot, name)
+        if (total <= 0) {
+          bot.chat(`Não tenho ${name}.`)
+          return
+        }
+        const amount = Math.max(1, Math.min(total, Number.parseInt(amountArg, 10) || total))
+        const deposited = await storage.depositMany(bot, { [name]: amount })
+          .catch((err) => { console.log(`[baú] ${name}: ${err.message}`); return {} })
+        if (isCancelled()) return
+        const text = Object.entries(deposited).map(([key, value]) => `${value}x ${key}`).join(', ')
+        bot.chat(text ? `Guardei no baú: ${text}.` : `Não guardei ${name} (baú longe ou cheio).`)
+        return
+      }
+      const cargo = await storage.depositCargo(bot)
+        .catch((err) => { console.log(`[baú] carga: ${err.message}`); return {} })
+      if (isCancelled()) return
+      const text = Object.entries(cargo).map(([key, value]) => `${value}x ${key}`).join(', ')
+      bot.chat(text ? `Guardei no baú: ${text}.` : 'Nada para guardar.')
+    }, { resume: 'ficar' })
+  }
+
+  // Missão do dono: juntar N de CADA minério, contando pelo item na mochila.
+  // Missão de minérios em equipe: o principal (se não estiver em criativo) e
+  // mineradores ajudantes descem em degraus, cada um numa família de minério.
+  // Progresso = mochilas da equipe + baú central. `!minerios [qtd] [ajudantes]`.
+  function startOreMission(amountArg, helpersArg) {
+    const target = Math.max(1, Math.min(64, Number.parseInt(amountArg, 10) || 64))
+    const creative = bot.game?.gameMode === 'creative'
+    const parsedHelpers = Number.parseInt(helpersArg, 10)
+    const wantHelpers = Math.max(0, Number.isFinite(parsedHelpers) ? parsedHelpers : (creative ? 3 : 2))
+    setResumeTask({ kind: 'minerios', target, helpers: wantHelpers })
+    runTask('missão: minérios', async (isCancelled) => {
+      const count = (name) => oreMission.countItem(bot, name)
+      const helperBots = () => colony.controllers('minerador')
+      // Mochilas da equipe + baú; minério bruto e fundido contam juntos (ferro bruto + lingote).
+      const teamCount = (item) => oreMission.itemsFor(item).reduce((total, name) => {
+        let sum = creative ? 0 : count(name)
+        for (const { worker } of helperBots()) {
+          sum += (worker.bot.inventory?.items?.() || []).filter((i) => i.name === name).reduce((acc, i) => acc + i.count, 0)
+        }
+        return total + sum + (storage.configured() ? (storage.cachedSummary()[name] || 0) : 0)
+      }, 0)
+
+      // Pede ajuda: cria os mineradores que faltam (até a capacidade da colônia).
+      const missing = Math.min(wantHelpers - helperBots().length, botManager.capacity())
+      if (missing > 0) {
+        try {
+          const created = await botManager.create('minerador', missing)
+          persistSoon()
+          bot.chat(`Chamei ajuda: ${created.map((w) => w.name).join(', ')}.`)
+        } catch (err) {
+          console.log(`[minérios] não consegui criar ajudantes: ${err.message}`)
+        }
+      }
+      const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+      // Espera os ajudantes entrarem no mundo (até 30 s).
+      for (let i = 0; i < 30 && !isCancelled() && helperBots().some(({ worker }) => !worker.bot.entity); i++) await pause(1000)
+      if (storage.configured()) await storage.summary(bot).catch((err) => console.log(`[minérios] não li o baú: ${err.message}`))
+      if (isCancelled()) return
+
+      const mainBadWood = [] // árvores que o principal não conseguiu cortar nesta missão
+      const members = () => {
+        const list = []
+        if (!creative && bot.entity && bot.health > 0) {
+          list.push({
+            name: bot.username,
+            bot,
+            mine: async (family, need, cancel) => {
+              const hasIronPick = () => bot.inventory.items().some((item) => ['iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'].includes(item.name))
+              if (family.tool === 'iron' && !hasIronPick()) {
+                // Sem madeira (subsolo): sobe até a base; o craft corta as árvores por perto.
+                const hasWood = () => bot.inventory.items().some((i) => /_(log|planks|stem)$/.test(i.name)) || count('stick') >= 2
+                const home = homeProvider()
+                if (!hasWood() && home) {
+                  console.log('[minérios] sem madeira aqui; subindo até a base')
+                  await food.goTo(bot, new goals.GoalNear(Math.floor(home.x), Math.floor(home.y), Math.floor(home.z), 3), 120000).catch((err) => console.log(`[minérios] subir: ${err.message}`))
+                  if (cancel()) return { ok: false, retry: true, reason: 'interrompido' }
+                }
+                // Sem árvore perto da base: vai até o tronco mais próximo à vista (fora de áreas que já falharam).
+                // 6 troncos: gravetos e, sem carvão, combustível da fornalha.
+                const isLog = (name) => /_(log|stem)$/.test(name)
+                if (!hasWood()) await gather.mineBlocks(bot, isLog, 6, cancel).catch(() => 0)
+                if (!hasWood() && !cancel()) {
+                  const logIds = bot.registry.blocksArray.filter((b) => isLog(b.name)).map((b) => b.id)
+                  const isBad = (p) => mainBadWood.some((q) => p.distanceTo(q) <= 8)
+                  const tree = (bot.findBlocks({ matching: logIds, maxDistance: 128, count: 64 }) || []).find((p) => !isBad(p))
+                  if (tree) {
+                    console.log(`[minérios] indo cortar árvore em ${tree.x},${tree.y},${tree.z}`)
+                    await food.goTo(bot, new goals.GoalNear(tree.x, tree.y, tree.z, 3), 120000).catch((err) => console.log(`[minérios] até a árvore: ${err.message}`))
+                    if (!cancel()) await gather.mineBlocks(bot, isLog, 6, cancel).catch(() => 0)
+                    if (!hasWood()) mainBadWood.push(tree)
+                  }
+                  if (cancel()) return { ok: false, retry: true, reason: 'interrompido' }
+                }
+                if (!hasWood()) return { ok: false, retry: true, reason: 'sem madeira para gravetos' }
+                const ingots = () => oreMission.countItem(bot, 'iron_ingot')
+                if (ingots() < 3 && count('raw_iron') > 0) {
+                  await craft.smeltItem(bot, 'raw_iron', Math.min(count('raw_iron'), 3 - ingots()), cancel).catch((err) => console.log(`[minérios] fundir ferro: ${err.message}`))
+                }
+                await craft.craftItem(bot, 'iron_pickaxe', 1, cancel).catch((err) => console.log(`[minérios] picareta de ferro: ${err.message}`))
+                // Sem a picareta certa, cavar não rende item: tenta de novo depois em vez de gastar tentativa.
+                if (!hasIronPick()) return { ok: false, retry: true, reason: 'sem picareta de ferro' }
+              }
+              const names = family.blocks.filter((name) => bot.registry.blocksByName[name])
+              return deepmine.mineDeep(bot, { names, item: family.item, target: count(family.item) + need, isCancelled: cancel, floor: -58, maxSteps: 200 })
+            }
+          })
+        }
+        for (const { worker, controller } of helperBots()) {
+          if (!worker.bot.entity || worker.bot.health <= 0 || controller.state === 'desconectado') continue
+          list.push({
+            name: worker.name,
+            bot: worker.bot,
+            stop: () => { if (controller.currentTask?.type === 'minerar_fundo') controller.cancel() },
+            mine: (family, need) => controller.run({
+              type: 'minerar_fundo', blocks: family.blocks, item: family.item, tool: family.tool, count: need
+            })
+          })
+        }
+        return list
+      }
+
+      // Se a missão for cancelada, os ajudantes param de cavar também.
+      const stopHelpers = setInterval(() => {
+        if (!isCancelled()) return
+        clearInterval(stopHelpers)
+        for (const { controller } of helperBots()) if (controller.currentTask?.type === 'minerar_fundo') controller.cancel()
+      }, 1000)
+      bot.chat(`Missão: ${target} de cada minério. Equipe: ${members().map((m) => m.name).join(', ') || 'ninguém'}${creative ? ' (estou em criativo; só coordeno)' : ''}.`)
+      let result
+      try {
+        result = await oreMission.teamMission({
+          target,
+          members,
+          teamCount,
+          isCancelled,
+          // Ouro, redstone, diamante e esmeralda: só quem tem picareta de ferro ou ferro para fazer uma.
+          canMine: (member, family) => {
+            if (family.tool !== 'iron') return true
+            const items = member.bot?.inventory?.items?.() || []
+            const n = (name) => items.filter((i) => i.name === name).reduce((sum, i) => sum + i.count, 0)
+            if (['iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe'].some((name) => n(name) > 0)) return true
+            // Para fazer uma: 3 de ferro. A madeira dos gravetos o bot busca na superfície se faltar.
+            return n('raw_iron') + n('iron_ingot') >= 3
+          },
+          log: (text) => console.log(`[minérios] ${text}`),
+          onProgress: (family, have) => bot.chat(`${family.label}: ${Math.min(have, target)}/${target}`)
+        })
+      } finally {
+        clearInterval(stopHelpers)
+      }
+      if (isCancelled()) return
+      const resumo = Object.entries(result.progress).map(([key, value]) => `${key} ${value}`).join(', ')
+      console.log(`[minérios] resumo: ${resumo}`)
+      for (const g of result.gaveUp) console.log(`[minérios] desisti de ${g.key}: ${g.reason}`)
+      bot.chat(result.ok ? `Missão concluída: ${target} de cada minério (mochilas + baú).` : `Missão parcial: ${resumo}`.slice(0, 256))
+      if (result.ok) setResumeTask(null)
+    })
+  }
+
+  // Retoma dentro da mesma sessão a tarefa que um combate/abrigo cancelou.
+  function resumePendingTask() {
+    const task = resumeTask.pending(resumeTaskRecord)
+    if (!task || process.env.MBOT_RESUME_RETRY === '0') return false
+    if (Date.now() < resumeNextAt) return false
+    if (resumeAttempts >= resumeTask.MAX_ATTEMPTS) {
+      console.log('[retomada] desisti depois de ' + resumeAttempts + ' tentativas')
+      setResumeTask(null)
+      return false
+    }
+    resumeAttempts++
+    resumeNextAt = Date.now() + resumeTask.retryDelay(resumeAttempts)
+    console.log(`[retomada] tentativa ${resumeAttempts}: ${resumeTask.describe(task)}`)
+    if (task.kind === 'trigo') startWheat(task.target)
+    else if (task.kind === 'lapis') startLapis(task.target)
+    else if (task.kind === 'dar') startHandover(task.name, task.amount)
+    else if (task.kind === 'pao') startBread(task.breads)
+    return true
+  }
+
+  // Trigo: sementes do capim, arar, plantar e esperar amadurecer.
+  function startWheat(amountArg) {
+    const target = Math.max(3, Math.min(192, Number.parseInt(amountArg, 10) || 24))
+    setResumeTask({ kind: 'trigo', target })
+    runTask('plantar e colher trigo', async (isCancelled) => {
+      const hoe = await farm.ensureHoe(bot, { craftItem: craft.craftItem })
+      if (!hoe) {
+        bot.chat('Não consegui uma enxada para arar (preciso de tábuas/gravetos).')
+        return
+      }
+      // Já existe plantação? Cuida dela em vez de juntar sementes de novo.
+      const existing = farm.countCrops(bot)
+      if (existing > 0) {
+        console.log(`[trigo] plantação existente: ${existing} pé(s); pulando sementes`)
+        bot.chat(`Já tenho ${existing} pés de trigo; vou cuidar deles.`)
+        const early = await farm.harvestRipe(bot, isCancelled)
+        if (!isCancelled() && early.harvested > 0) bot.chat(`Colhi ${early.harvested} trigos maduros.`)
+        const grownExisting = await farm.waitRipe(bot, { minutes: 25, isCancelled })
+        if (isCancelled()) return
+        if (grownExisting.ok) {
+          const harvestExisting = await farm.harvestRipe(bot, isCancelled)
+          console.log(`[trigo] colheita maduros=${harvestExisting.ripe} colhidos=${harvestExisting.harvested} trigo=${farm.countItem(bot, 'wheat')}`)
+          if (isCancelled()) return
+          setResumeTask(null)
+          bot.chat(`Colhi ${harvestExisting.harvested} trigos. Tenho ${farm.countItem(bot, 'wheat')} (meta ${target}).`)
+        } else {
+          bot.chat('A plantação ainda não amadureceu; fica crescendo para depois.')
+        }
+        return
+      }
+      const seedWanted = Math.max(8, Math.min(64, target))
+      // Sementes: o baú central primeiro, capim depois.
+      if (storage.configured() && farm.countItem(bot, farm.SEED) < seedWanted) {
+        await storage.withdraw(bot, farm.SEED, seedWanted).catch(() => 0)
+        console.log(`[trigo] sementes no baú central: ${farm.countItem(bot, farm.SEED)}`)
+      }
+      const seeds = await farm.collectSeeds(bot, seedWanted, isCancelled, {
+        log: (text) => console.log(text),
+        // Sem capim por perto: anda em leque e tenta de novo.
+        move: async (round) => {
+          const angle = (round * Math.PI) / 3
+          const from = bot.entity.position
+          await food.goTo(bot, new goals.GoalXZ(Math.floor(from.x + Math.cos(angle) * 24), Math.floor(from.z + Math.sin(angle) * 24)), 20000)
+            .catch(() => {})
+        }
+      })
+      console.log(`[trigo] sementes ${seeds.seeds}/${seedWanted} (capim quebrado: ${seeds.blocks})`)
+      if (isCancelled()) return
+      if (!seeds.ok) {
+        bot.chat(`Sementes: ${seeds.seeds}/${seedWanted}. Não achei capim suficiente por perto.`)
+        return
+      }
+      bot.chat(`Tenho ${seeds.seeds} sementes. Vou arar e plantar.`)
+      const planted = await farm.plantArea(bot, {
+        center: bot.entity.position,
+        plots: Math.min(24, seeds.seeds + 4),
+        hoe,
+        isCancelled
+      })
+      if (isCancelled()) return
+      if (!(planted.tilled > 0)) {
+        bot.chat('Não achei terra para arar por perto; preciso de um pedaço de terra com espaço em cima.')
+        return
+      }
+      console.log(`[trigo] canteiros arados=${planted.tilled} plantados=${planted.planted}`)
+      bot.chat(`Canteiros: ${planted.tilled} arados, ${planted.planted} plantados. Esperando amadurecer.`)
+      const early = await farm.harvestRipe(bot, isCancelled)
+      if (!isCancelled() && early.harvested > 0) bot.chat(`Colhi ${early.harvested} trigos que já estavam maduros.`)
+      const grown = await farm.waitRipe(bot, { minutes: 25, isCancelled })
+      if (isCancelled()) return
+      if (!grown.ok) {
+        bot.chat('Nada amadureceu nesse tempo; a plantação fica crescendo para depois.')
+        return
+      }
+      const harvest = await farm.harvestRipe(bot, isCancelled)
+      console.log(`[trigo] colheita maduros=${harvest.ripe} colhidos=${harvest.harvested} trigo=${farm.countItem(bot, 'wheat')}`)
+      if (isCancelled()) return
+      setResumeTask(null)
+      bot.chat(`Colhi ${harvest.harvested} trigos. Tenho ${farm.countItem(bot, 'wheat')} (meta ${target}).`)
+    })
+  }
+
+  // Pão: 3 trigos por pão.
+  function startBread(amountArg) {
+    const breads = Math.max(1, Math.min(64, Number.parseInt(amountArg, 10) || 8))
+    runTask('fazer pão', async (isCancelled) => {
+      const wheat = farm.countItem(bot, 'wheat')
+      if (wheat < farm.WHEAT_PER_BREAD) {
+        bot.chat(`Tenho ${wheat} trigo; cada pão pede ${farm.WHEAT_PER_BREAD}. Use !trigo primeiro.`)
+        return
+      }
+      const possible = Math.floor(wheat / farm.WHEAT_PER_BREAD)
+      const wanted = Math.min(breads, possible)
+      await craft.craftItem(bot, 'bread', wanted, isCancelled)
+      if (isCancelled()) return
+      bot.chat(`Pão: ${farm.countItem(bot, 'bread')} no inventário (trigo restante: ${farm.countItem(bot, 'wheat')}).`)
+    }, { resume: 'ficar' })
+  }
+
+  // Um bot acordado impede a noite de passar para quem está na cama: sair com
+  // código 0 (o supervisor não reconecta) e voltar depois com a tarefa pendente.
+  let sleepQuit = false
+  async function disableForSleep(reason) {
+    if (sleepQuit || quitRequested) return
+    sleepQuit = true
+    quitRequested = true
+    console.log(`[sono] ${reason}; desligando. Tarefa pendente: ${resumeTask.describe(resumeTaskRecord)}`)
+    bot.chat('Vou sair para vocês dormirem. Volto depois e retomo o que eu estava fazendo.')
+    await persistState().catch(() => {})
+    botManager.stopAll()
+    bot.quit()
+  }
+
+  function checkSleepRequest() {
+    if (process.env.MBOT_SLEEP_DISABLE === '0' || sleepQuit || quitRequested || !bot.entity) return
+    const sleepers = sleepWatch.sleepingOthers(bot, { skip: (name) => Boolean(botManager.get(name)) })
+    if (sleepers.length) disableForSleep(`${sleepers.map((s) => s.name).join(', ')} ${sleepers[0].why}`)
+  }
+  setInterval(checkSleepRequest, 2000).unref?.()
+
   bot.on('chat', async (username, message) => {
     if (username === bot.username || botManager.get(username)) return
+    // O dono avisando que vai dormir: sair para a noite poder passar.
+    if (process.env.MBOT_SLEEP_DISABLE !== '0' && sleepWatch.isSleepMessage(message)) {
+      disableForSleep(`${username} quer dormir`)
+      return
+    }
     const owner = ownerName()
     if (owner && username !== owner) return
     if (!resolvedOwner) resolvedOwner = username
@@ -2235,6 +3984,7 @@ async function main() {
     switch (cmd) {
       case '!parar':
         console.log(`Comando !parar recebido de ${username}. Encerrando bot e colônia...`)
+        setResumeTask(null) // parada explícita não é retomada
         quitRequested = true
         await persistState().catch(() => {})
         botManager.stopAll()
@@ -2242,6 +3992,8 @@ async function main() {
         break
       case '!seguir':
         autonomous = false
+        routineEnabled = false
+        brainEnabled = false
         clearPatrolState()
         persistSoon()
         cancelTask()
@@ -2263,10 +4015,117 @@ async function main() {
       case '!comida':
         searchFood(true)
         break
+      // Entrega ao dono: caminha até ele e joga as pilhas no pé.
+      case '!dar':
+      case '!entregar':
+        startHandover(args[0], args[1], args[2])
+        break
+      // Lápis fica fundo: desce cavando degraus e confirma pelo item no inventário.
+      case '!lapis':
+        startLapis(args[0])
+        break
+      // Missão: 64 de cada minério (padrão).
+      case '!minerios':
+        startOreMission(args[0], args[1])
+        break
+      // Trigo: sementes do capim -> arar -> plantar -> esperar -> colher.
+      case '!trigo':
+        startWheat(args[0])
+        break
+      // Pão: 3 trigos por pão, no craft normal.
+      case '!pao':
+      case '!pão':
+        startBread(args[0])
+        break
+      // Diagnóstico: o que o cliente vê num bloco (ex.: !bloco -241 64 -11).
+      case '!bloco': {
+        const [bx, by, bz] = args.slice(0, 3).map((value) => Number.parseInt(value, 10))
+        if (![bx, by, bz].every(Number.isFinite)) {
+          bot.chat('Uso: !bloco <x> <y> <z>  ex.: !bloco -241 64 -11')
+          return
+        }
+        const block = bot.blockAt(new Vec3(bx, by, bz))
+        const report = `${bx},${by},${bz}: ${block ? `${block.name} (${block.boundingBox})` : 'chunk não carregado'}`
+        console.log(`[bloco] ${report}`)
+        bot.chat(report)
+        break
+      }
+      // Bolos: baú novo na base; se o servidor recusar, derruba no chão.
+      case '!bolos':
+        startCakeFlow()
+        break
+      // Sair da água (nadar até terra seca).
+      case '!sair':
+        startUnstick()
+        break
+      // Cria o baú de entrega onde o bot está e passa a usá-lo.
+      case '!bau':
+        startMakeDeliveryChest()
+        break
+      // Guardar no baú central (ex.: !guardar bolo 26).
+      case '!guardar':
+        startStoreInStock(args[0], args[1])
+        break
+      case '!ferro': {
+        const amount = Math.max(1, Math.min(128, Number.parseInt(args[0], 10) || Number(process.env.MBOT_AUTO_IRON_BATCH) || 32))
+        runTask('minerar ferro para o baú', async (isCancelled) => {
+          try {
+            const result = await mineIronBatch(amount, isCancelled)
+            const text = Object.entries(result.deposited || {}).map(([name, quantity]) => `${quantity}x ${name}`).join(', ')
+            if (!isCancelled()) bot.chat(`Ferro: minerei ${result.mined}, fundi ${result.smelted}${text ? `, guardei ${text}` : ', nada guardado'}.`)
+          } catch (err) {
+            if (!isCancelled()) bot.chat(`Não consegui o lote de ferro: ${err.message}`)
+          }
+        })
+        break
+      }
+      case '!cama':
+        runTask('fazer cama', async (isCancelled) => {
+          try {
+            const bed = await bedLib.ensureBed(bot, isCancelled, {
+              allowHunt: true,
+              log: (msg) => console.log(msg),
+              say: (msg) => bot.chat(msg)
+            })
+            if (!bed || isCancelled()) return
+            const p = bed.position.floored()
+            bot.chat(`Cama pronta em X=${p.x}, Y=${p.y}, Z=${p.z}.`)
+            if (night.isNight(bot)) {
+              const how = await bedLib.useBed(bot, bed, isCancelled)
+              if (!isCancelled()) bot.chat(how === 'dormi' ? 'Bom dia! Dormi bem.' : 'Cama usada; ponto de renascimento registrado.')
+            }
+          } catch (err) {
+            if (!isCancelled()) bot.chat(`Não consegui fazer a cama: ${err.message}`)
+          }
+        })
+        break
+      case '!dormir': {
+        if (!night.isNight(bot)) {
+          bot.chat('Só durmo à noite. Use !cama para eu deixar uma pronta.')
+          break
+        }
+        const bed = night.findBed(bot)
+        if (!bed) {
+          bot.chat('Não vejo cama perto. Use !cama para eu fazer uma.')
+          break
+        }
+        runTask('dormir', async (isCancelled) => {
+          const how = await bedLib.useBed(bot, bed, isCancelled)
+          if (how === 'dormi' && !isCancelled()) bot.chat('Bom dia! Dormi bem.')
+        })
+        break
+      }
       case '!ver':
         if (!bot.entity) return
-        for (const line of perception.describe(bot)) bot.chat(line)
+        for (const line of perception.describe(bot)) { console.log(`[ver] ${line}`); bot.chat(line) }
         break
+      case '!ondeestou':
+      case '!onde': {
+        if (!bot.entity) return
+        const where = situation.whereAmI(bot, { worldMemory, waypoints: waypointManager })
+        for (const line of situation.describeSituation(where)) { console.log(`[onde] ${line}`); bot.chat(line) }
+        break
+      }
       case '!atacar': {
         const name = args[0]
         const target = bot.nearestEntity((e) => e !== bot.entity && e.type !== 'player' &&
@@ -2279,8 +4138,80 @@ async function main() {
         defend(target)
         break
       }
+      case '!cerebro': {
+        const action = String(args[0] || 'on').toLowerCase()
+        if (['off', 'parar', 'desligar'].includes(action)) {
+          brainEnabled = false
+          cancelTask()
+          mode = 'seguir'
+          persistSoon()
+          bot.chat('Cérebro desligado. Voltando a te seguir.')
+          break
+        }
+        if (['status', 'agora'].includes(action)) {
+          bot.chat(brainStatus())
+          break
+        }
+        if (!['on', 'ligar', 'auto'].includes(action)) {
+          bot.chat('Uso: !cerebro [on|off|status].')
+          break
+        }
+        brainEnabled = true
+        routineEnabled = false
+        autonomous = false
+        clearPatrolState()
+        cancelTask()
+        mode = 'ficar'
+        brainPauseUntil = Date.now() + 1200
+        brainLastProgress = Date.now()
+        brainLastMove = Date.now()
+        brainLastAction = null
+        persistSoon()
+        if (!waypointOrBase('base') && !setBaseHere()) {
+          bot.chat('Sem base definida; o cérebro vai priorizar sobrevivência e resgate.')
+        }
+        console.log('[cérebro] ligado')
+        bot.chat(`Cérebro ligado! ${brainStatus()}`)
+        break
+      }
+      case '!rotina': {
+        const action = String(args[0] || 'on').toLowerCase()
+        if (['off', 'parar', 'desligar'].includes(action)) {
+          routineEnabled = false
+          cancelTask()
+          mode = 'seguir'
+          persistSoon()
+          bot.chat('Rotina desligada. Voltando a te seguir.')
+          break
+        }
+        if (['status', 'agora'].includes(action)) {
+          bot.chat(routineStatus())
+          break
+        }
+        // Liga (ou religa) a rotina diária. Qualquer !rotina sem argumento
+        // também liga, para o comando ser curto no chat.
+        routineEnabled = true
+        brainEnabled = false
+        autonomous = false
+        clearPatrolState()
+        cancelTask()
+        mode = 'ficar'
+        routinePauseUntil = Date.now() + 1200
+        routineBaseBlockedUntil = 0
+        routineDepositBlockedUntil = 0
+        routineLastPhase = routineLib.phaseFor(routineTimeOfDay())
+        persistSoon()
+        if (!waypointOrBase('base') && !setBaseHere()) {
+          bot.chat('Sem base definida: de dia eu trabalho e à noite improviso abrigo.')
+        }
+        console.log(`[rotina] ligada na fase ${routineLastPhase}`)
+        bot.chat(`Rotina ligada! ${routineStatus()}`)
+        break
+      }
       case '!autonomo':
       case '!autônomo':
+        routineEnabled = false
+        brainEnabled = false
         clearPatrolState()
         if (args[0] === 'off' || args[0] === 'parar') {
           autonomous = false
@@ -2304,16 +4235,20 @@ async function main() {
         break
       case '!ficar':
         autonomous = false
+        routineEnabled = false
+        brainEnabled = false
         clearPatrolState()
-        persistSoon()
+        setResumeTask(null)
         cancelTask()
         mode = 'ficar'
         bot.chat('Ok, fico aqui.')
         break
       case '!cancelar':
         autonomous = false
+        routineEnabled = false
+        brainEnabled = false
         clearPatrolState()
-        persistSoon()
+        setResumeTask(null)
         cancelTask()
         mode = 'seguir'
         bot.chat('Tarefa cancelada. Voltando a te seguir.')
@@ -2375,8 +4310,9 @@ async function main() {
         bot.chat(`X=${p.x.toFixed(1)}, Y=${p.y.toFixed(1)}, Z=${p.z.toFixed(1)}`)
         break
       case '!ajuda':
+        bot.chat('Missões: !missao pegar|coletar <item> <qtd> [guardar], !missao fabricar <item> <qtd> [guardar], !missao entregar <item> <qtd> [bau|mao], !missao ir <local>, !missao status, !missao cancelar <id>, !missao retomar <id>')
         bot.chat('Memória: !lembrar <nome> aqui, !lembrar <chave> = <valor>, !esquecer <nome>, !memoria [tipo], !onde <coisa>')
-        bot.chat('Comandos: !seguir, !ficar, !autonomo [off], !metas, !local, !ir, !voltar, !patrulha, !explorar, !enviar, !animais, !curral, !capturar, !reproduzir, !manejo, !produto, !tosquiar, !servidor, !minerar, !fabricar, !cozinhar, !atacar, !comer, !comida, !ver, !status, !pos, !cancelar, !parar')
+        bot.chat('Comandos: !seguir, !ficar, !cerebro [off|status], !rotina [off|status], !autonomo [off], !metas, !local, !ir, !voltar, !patrulha, !explorar, !enviar, !animais, !curral, !capturar, !reproduzir, !manejo, !produto, !tosquiar, !servidor, !minerar, !fabricar, !cozinhar, !atacar, !comer, !comida, !cama, !dormir, !ferro [qtd], !lapis [qtd], !dar <item> [qtd] [mao], !trigo [qtd], !pao [qtd], !guardar [item] [qtd], !bau, !bolos, !sair, !minerios [qtd], !ver, !ondeestou, !status, !pos, !cancelar, !parar')
         bot.chat('Colônia: !base aqui, !estoque aqui, !projeto <casa|fazenda|mina|vila>, !projeto planta <nome>, !projeto status, !smoke, !colonia auto, !colonia necessidades, !bot, !bots, !ordem, !abastecer, !construir <casa|fazenda|mina|curral|planta>, !plantas, !todos voltar, !tarefas')
         bot.chat('Auditoria: !verify, !events [n], !freeze [nome], !status server')
         break

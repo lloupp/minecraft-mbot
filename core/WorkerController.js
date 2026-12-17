@@ -14,15 +14,24 @@ const { candidateIntents, deterministicPlayerPolicy, bestWeapon } = require('../
 const night = require('../lib/night')
 const bedLib = require('../lib/bed')
 const craft = require('../lib/craft')
+const deepmine = require('../lib/deepmine')
+const climb = require('../lib/climb')
+const fear = require('../lib/fear-mode')
 const { realStateSnapshot } = require('../lib/real-state')
 const worldObserver = require('../lib/world-observer')
 const { STATUS: MEMORY_STATUS } = require('../lib/world-memory')
 const { preparationRadius, executePreparationStep, preparationDispatchTask, preparationIntegrationPreflight, preparationIntegrationTask, preparationStateSnapshot } = require('../lib/forced-preparation')
+const { isEquipment } = require('./StorageManager')
+const unstick = require('../lib/unstick')
+const { applyBaritoneProfile } = require('../lib/baritone-movements')
+const { movementProfileFor, leashRadiusFor, clampToLeash, horizontalDistance, bestArmorBySlot } = require('../lib/swarm-roles')
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 const HUNGRY = 14         // abaixo disso come o que tiver
 const FLEE_DISTANCE = 16  // distância que tenta manter da ameaça
+const FAR_WOOD_RANGE = 128 // busca de árvore longe da base (chunks carregados)
+const UNREACHABLE_WOOD_RADIUS = 8 // em volta de uma árvore que falhou
 const FLEE_MS = 4000      // tempo fugindo
 const CREEPER_RANGE = 5   // creeper mais perto que isso: foge
 // Blocos naturais que podem ser cavados para abrir a linha do curral.
@@ -121,13 +130,14 @@ function protectPenBlocks(moves, registry) {
 }
 
 class WorkerController {
-  constructor({ bot, name, role, homeProvider, ownerProvider, storage = null, production = null, logger = console, shadow = null, worldMemory = null, juliaAuthority = null }) {
+  constructor({ bot, name, role, homeProvider, ownerProvider, storage = null, production = null, logger = console, shadow = null, worldMemory = null, juliaAuthority = null, onStorageConfigured = null }) {
     this.bot = bot
     this.name = name
     this.role = role
     this.homeProvider = homeProvider
     this.ownerProvider = ownerProvider
     this.storage = storage
+    this.onStorageConfigured = onStorageConfigured
     this.production = production
     this.logger = logger
     // Shadow mode do Laya (opcional): só observa em paralelo, nunca decide
@@ -168,9 +178,10 @@ class WorkerController {
 
     bot.once('spawn', () => {
       this.workMoves = new Movements(bot)
-      // Navegação não escava atalhos (nem pedra à mão, nem construções).
+      // Perfil de movimento estilo Baritone/MinePilot por papel (minerador
+      // tunela, construtor anda de andaime barato, resto anda em superfície).
       // Coleta e obras continuam cavando explicitamente com bot.dig.
-      this.workMoves.canDig = false
+      applyBaritoneProfile(this.workMoves, movementProfileFor(this.role))
       // Subir empilhando blocos (terra/pedregulho do próprio inventário) é o único
       // jeito de sair de um poço 1x1 que o worker cavou minerando para baixo.
       this.workMoves.allow1by1towers = true
@@ -186,6 +197,8 @@ class WorkerController {
       protectPenBlocks(this.penMoves, bot.registry)
       bot.pathfinder.setMovements(this.workMoves)
       bot.pathfinder.tickTimeout = PATH_TICK_MS
+      this.logger.log(`[colônia] ${this.name} movimento=${this.workMoves.profileName} coleira=${leashRadiusFor(this.role)}bl`)
+      this.equipBestArmor().catch(() => {})
       bot.pathfinder.thinkTimeout = PATH_THINK_MS
       this.state = 'ocioso'
       this.survivalTimer = setInterval(() => this.survivalTick(), 1000)
@@ -211,7 +224,7 @@ class WorkerController {
           // Sufocando (areia/cascalho caiu na cabeça): cava para sair, não é ataque.
           this.digOut().catch((err) => this.logger.log(`[colônia] ${this.name} soterrado: ${err.message}`))
           this.lastAttacker = null
-        } else if (!this.defending) {
+        } else if (!this.defending && !fear.invulnerable(bot)) {
           this.defend(this.lastAttacker).catch((err) => this.logger.log(`[colônia] ${this.name} defesa: ${err.message}`))
           this.lastAttacker = null
         }
@@ -231,7 +244,8 @@ class WorkerController {
   // Sobrevivência entre e durante tarefas: come quando tem fome e foge de creepers.
   survivalTick() {
     if (!this.bot.entity || this.defending) return
-    const creeper = this.bot.nearestEntity((e) => combat.EXPLOSIVE.has(e.name) &&
+    // Invencível (Resistência V/criativo): creeper não machuca, fugir só atrapalha a tarefa.
+    const creeper = !fear.invulnerable(this.bot) && this.bot.nearestEntity((e) => combat.EXPLOSIVE.has(e.name) &&
       e.position.distanceTo(this.bot.entity.position) <= CREEPER_RANGE)
     if (creeper) {
       this.defend(creeper).catch(() => {})
@@ -241,7 +255,205 @@ class WorkerController {
     // companion's recovery threshold, keeping eat()'s safe-food/concurrency guards.
     const needsFood = this.bot.food <= HUNGRY || (this.bot.food < 18 && this.bot.health < 20)
     if (needsFood && !this.bot.targetDigBlock) this.eat()
+    if (needsFood) this.emergencyFeedTick()
+    this.oxygenTick()
+    // Noite: sem protocolo, o worker apanha em loop de fuga até morrer
+    // (visto no Minecraft: esqueletos/phantoms na base, 10dez). Subterrâneo
+    // (y<35) já é abrigo natural — não arranca o minerador de lá.
+    if (!this._nightBusy && Date.now() >= (this._nextNightAt || 0) && night.isNight(this.bot) && this.bot.entity.position.y >= 35) {
+      this.nightProtocol().catch((err) => this.logger.log(`[colônia] ${this.name} noite: ${err.message}`))
+      return
+    }
+    this.recoverDropsTick()
+    this.armorTick()
+    this.leashTick()
     this.progressTick()
+  }
+
+  // Fome + machucado sem comida na mochila: pega no baú; sem baú suprido,
+  // caça em busca larga. Sem isso o worker ficava horas com HP baixo
+  // esperando a tarefa de comida de outro papel (visto: artesão HP 6, 10dez).
+  emergencyFeedTick() {
+    if (this.eating || this.defending || this._nightBusy || food.hasFood(this.bot)) return
+    const now = Date.now()
+    if (now < (this._nextEmergencyFeedAt || 0)) return
+    this._nextEmergencyFeedAt = now + 45000
+    this.emergencyFeed().catch(() => {})
+  }
+
+  async emergencyFeed() {
+    const bot = this.bot
+    // Assume o controle como o defend(): sem cancelar a tarefa atual, o
+    // pathfinder dos dois briga pelo goal e a caça nunca conclui (visto:
+    // artesão HP 1, fome 0, caçadas silenciosas sem resultado, 10dez).
+    this.cancel()
+    this.defending = true
+    this.state = 'defendendo'
+    const version = this.taskVersion
+    const isCancelled = () => version !== this.taskVersion
+    try {
+      if (this.storage?.configured()) {
+        const cached = this.storage.cachedStock?.() || {}
+        const candidates = ['cooked_beef', 'cooked_porkchop', 'cooked_mutton', 'cooked_chicken', 'bread', 'baked_potato', 'apple', 'carrot', 'potato', 'cooked_cod', 'cooked_salmon', 'cake']
+          .filter((name) => (cached[name] || 0) > 0)
+        for (const name of candidates) {
+          if (isCancelled()) break
+          try {
+            await this.storage.withdraw(bot, name, 3)
+            this.logger.log(`[colônia] ${this.name} pegou ${name} no estoque (emergência)`)
+            break
+          } catch {}
+        }
+      }
+      if (!food.hasFood(bot) && !isCancelled()) {
+        const pens = this.builtPens()
+        const spare = (e) => pens.some((plan) => pointInsidePen(e.position, plan))
+        const got = await food.gatherFood(bot, isCancelled, { spare, range: 128, keepAlive: 1 }).catch(() => null)
+        if (got) this.logger.log(`[colônia] ${this.name} emergência: ${got}`)
+      }
+      if (food.hasFood(bot) && !isCancelled()) await this.eat()
+    } finally {
+      this.defending = false
+      if (!isCancelled()) {
+        this.state = 'ocioso'
+        bot.pathfinder?.setGoal(null)
+      }
+    }
+  }
+
+  // Oxigênio acabando (fuga entrou na água): sobe pra respirar antes de afogar.
+  oxygenTick() {
+    const bot = this.bot
+    if (bot.oxygenLevel == null || bot.oxygenLevel > 6 || !bot.entity?.isInWater) return
+    const now = Date.now()
+    if (now < (this._nextSwimUpAt || 0)) return
+    this._nextSwimUpAt = now + 3000
+    unstick.swimUp(bot, { isCancelled: () => false }).catch(() => {})
+  }
+
+  // Protocolo noturno do worker: cama ou abrigo cavado até amanhecer
+  // (night.spendNight, o mesmo do bot principal). Durante a noite o worker
+  // fica 'abrigando' e a colônia não distribui tarefa pra ele.
+  async nightProtocol() {
+    if (this._nightBusy) return
+    this._nightBusy = true
+    this.cancel()
+    this.defending = true
+    this.state = 'abrigando'
+    const version = this.taskVersion
+    const isCancelled = () => version !== this.taskVersion
+    try {
+      await this.eat().catch(() => {})
+      const result = await night.spendNight(this.bot, isCancelled, { say: () => {} })
+      this.logger.log(`[colônia] ${this.name} noite: ${result || 'abrigo'}`)
+    } catch (err) {
+      this.logger.log(`[colônia] ${this.name} abrigo noturno falhou: ${err.message}`)
+      // Fallback: cava a toca no próprio pé em vez de repetir o spot inalcançável.
+      try {
+        if (!isCancelled()) {
+          const spot = this.bot.entity.position.floored()
+          const lid = await night.digShelter(this.bot, spot, isCancelled)
+          while (night.nightFalling(this.bot) && !isCancelled()) await sleep(2000)
+          if (!isCancelled()) {
+            if (!(await night.leaveShelter(this.bot, lid, spot.offset(0, 1, 0)))) await night.leaveShelter(this.bot, lid, spot.offset(0, 1, 0))
+            this.logger.log(`[colônia] ${this.name} noite: abrigo no pé`)
+          }
+        }
+      } catch (fbErr) {
+        this.logger.log(`[colônia] ${this.name} abrigo no pé falhou: ${fbErr.message}`)
+        this._nextNightAt = Date.now() + 30000
+      }
+    } finally {
+      this._nightBusy = false
+      this.defending = false
+      if (!isCancelled()) {
+        this.state = 'ocioso'
+        this.bot.pathfinder?.setGoal(null)
+      }
+    }
+  }
+
+  // Depois de renascer, volta ao local da morte e recolhe o que dropou
+  // (some em ~5 min no servidor). Uma tentativa por morte, só ocioso e de dia.
+  recoverDropsTick() {
+    const rec = this._deathDrops
+    if (!rec || this._recoverBusy) return
+    if (Date.now() - rec.at > 4 * 60 * 1000) { this._deathDrops = null; return }
+    if (this.state !== 'ocioso' || this.currentTask) return
+    const dist = this.bot.entity.position.distanceTo(rec.position)
+    if (dist > 160) { this._deathDrops = null; return }
+    this._deathDrops = null
+    this.recoverDeathDrops(rec).catch(() => {})
+  }
+
+  async recoverDeathDrops(rec) {
+    this._recoverBusy = true
+    this.cancel()
+    this.defending = true
+    this.state = 'recuperando'
+    const version = this.taskVersion
+    const isCancelled = () => version !== this.taskVersion
+    const before = this.bot.inventory?.items?.().reduce((sum, i) => sum + i.count, 0) || 0
+    try {
+      await food.collectDrops(this.bot, rec.position, isCancelled, { timeoutMs: 60000, radius: 10 })
+      const after = this.bot.inventory?.items?.().reduce((sum, i) => sum + i.count, 0) || 0
+      this.logger.log(`[colônia] ${this.name} recuperou ${Math.max(0, after - before)} item(ns) da morte anterior`)
+    } catch (err) {
+      this.logger.log(`[colônia] ${this.name} recuperação falhou: ${err.message}`)
+    } finally {
+      this._recoverBusy = false
+      this.defending = false
+      if (!isCancelled()) {
+        this.state = 'ocioso'
+        this.bot.pathfinder?.setGoal(null)
+      }
+    }
+  }
+
+  // Reflexo do enxame do Jesse: veste sozinho a melhor armadura que já tem.
+  // Sem isso o worker tomava flechada de esqueleto de couro/nu enquanto
+  // trabalhava (visto no lenhador). Throttle de 30s; equipar só o que mudou.
+  armorTick() {
+    const now = Date.now()
+    if (now < (this._nextArmorAt || 0)) return
+    this._nextArmorAt = now + 30000
+    this.equipBestArmor().catch(() => {})
+  }
+
+  async equipBestArmor() {
+    const bot = this.bot
+    if (!bot.entity || bot.health <= 0 || this.defending) return
+    const items = bot.inventory?.items?.() || []
+    const best = bestArmorBySlot(items.map((i) => i.name))
+    this._wornArmor = this._wornArmor || {}
+    for (const [dest, name] of Object.entries(best)) {
+      if (this._wornArmor[dest] === name) continue
+      const item = items.find((i) => i.name === name)
+      if (!item) continue
+      try {
+        await bot.equip(item, dest)
+        this._wornArmor[dest] = name
+        this.logger.log(`[colônia] ${this.name} vestiu ${name} (${dest})`)
+      } catch {}
+    }
+  }
+
+  // Coleira territorial do Jesse: worker ocioso longe demais da base volta
+  // sozinho pra dentro do raio do seu papel. Trabalhando, ninguém interrompe.
+  leashTick() {
+    const bot = this.bot
+    const radius = leashRadiusFor(this.role)
+    if (!radius || !bot.entity || this.state !== 'ocioso' || this.defending || this.eating) return
+    const anchor = this.homeProvider?.()
+    if (!anchor) return
+    const dist = horizontalDistance(bot.entity.position, anchor)
+    if (dist == null || dist <= radius) return
+    const now = Date.now()
+    if (now < (this._nextLeashAt || 0)) return
+    this._nextLeashAt = now + 60000
+    const target = clampToLeash(bot.entity.position, anchor, radius)
+    this.logger.log(`[colônia] ${this.name} fora da coleira (${Math.round(dist)}bl > ${radius}bl); voltando`)
+    try { bot.pathfinder.setGoal(new goals.GoalNear(target.x, target.y, target.z, 2)) } catch {}
   }
 
   // Vigia genérico de falta de progresso: não decide nada sobre o jogo, só registra o que o worker fazia e o libera
@@ -255,7 +467,7 @@ class WorkerController {
     // Ociosidade curta entre tarefas não zera a contagem: visto no Minecraft (linha de base), 384 ciclos curtos de
     // find_food recusado no mesmo lugar por 38 min, cada um terminando em 'ocioso' por alguns segundos.
     if (this.state !== 'trabalhando') {
-      this._idleSince ??= now
+      if (this._idleSince == null) this._idleSince = now
       if (now - this._idleSince > NO_PROGRESS_IDLE_RESET_MS) this._progressAnchor = null
       return false
     }
@@ -439,7 +651,25 @@ class WorkerController {
   }
 
   async flee(threat, isCancelled) {
-    this.bot.pathfinder.setGoal(new goals.GoalInvert(new goals.GoalFollow(threat, FLEE_DISTANCE)), true)
+    // Longe da ameaça, mas sem cair na água: destino molhado vira afogamento
+    // (visto no Minecraft: construtor/artesão afogados fugindo, 10dez).
+    let dest = null
+    try {
+      const pos = this.bot.entity.position
+      const dx = pos.x - threat.position.x
+      const dz = pos.z - threat.position.z
+      const len = Math.hypot(dx, dz) || 1
+      const tx = Math.round(pos.x + (dx / len) * FLEE_DISTANCE)
+      const tz = Math.round(pos.z + (dz / len) * FLEE_DISTANCE)
+      const block = this.bot.blockAt(new Vec3(tx, Math.floor(pos.y), tz))
+      if (!block || (block.name !== 'water' && block.name !== 'lava')) dest = { x: tx, y: pos.y, z: tz }
+    } catch {}
+    if (!dest) {
+      const dry = this.dryLand(24)
+      if (dry) dest = { x: dry.x, y: dry.y, z: dry.z }
+    }
+    if (dest) this.bot.pathfinder.setGoal(new goals.GoalNear(dest.x, dest.y, dest.z, 2), true)
+    else this.bot.pathfinder.setGoal(new goals.GoalInvert(new goals.GoalFollow(threat, FLEE_DISTANCE)), true)
     const until = Date.now() + FLEE_MS
     while (Date.now() < until && !isCancelled()) await sleep(200)
   }
@@ -526,15 +756,18 @@ class WorkerController {
     // ao shadow mode SEM esperar por ela — quem chama `run()` recebe a mesma
     // promise de sempre, no mesmo instante de sempre.
     const taskPromise = (async () => {
+      let result
       try {
         this.useMoves(this.workMoves)
       await this.leaveLeftoverPen(isCancelled)
       if (isCancelled()) return { ok: false, code: 'CANCELLED', cancelled: true }
       if (this.bot.food <= HUNGRY) await this.eat()
-      let result
       switch (task.type) {
         case 'coletar_blocos':
           result = await this.gatherBlocks(task.resource, task.count || 1, isCancelled)
+          break
+        case 'minerar_fundo':
+          result = await this.mineDeepOre(task, isCancelled)
           break
         case 'fazenda':
           result = await this.farm(task.count || 1, isCancelled)
@@ -569,6 +802,9 @@ class WorkerController {
         case 'construir_casa':
           result = await this.buildHouse(isCancelled, task.offset)
           break
+        case 'construir_cerca_base':
+          result = await this.buildBaseFence(isCancelled, task.radius || 8)
+          break
         case 'construir_fazenda':
           result = await this.buildFarm(isCancelled, task.offset)
           break
@@ -599,8 +835,25 @@ class WorkerController {
         default:
           throw new Error(`tarefa desconhecida: ${task.type}`)
       }
-        return result
+      return result
       } finally {
+        if (!isCancelled() && this.storage && !['depositar', 'retirar_estoque', 'sincronizar_estoque'].includes(task.type)) {
+          const hasCargo = this.bot.inventory.items().some((item) => {
+            const keep = this.storage.reserveFor?.(this.bot, item) ?? (
+              isEquipment(item.name) ? item.count :
+                this.bot.registry?.foodsByName?.[item.name] ? Math.min(item.count, 8) : 0
+            )
+            return item.count > keep
+          })
+          if (hasCargo) {
+            try {
+              const deposited = await this.depositCargo()
+              if (result && typeof result === 'object') result.autoDeposited = deposited.deposited
+            } catch (err) {
+              this.logger.log?.(`[estoque] ${this.name} não conseguiu guardar a carga: ${err.message}`)
+            }
+          }
+        }
         if (!isCancelled() && this.state !== 'desconectado') {
           this.currentTask = null
           this.state = 'ocioso'
@@ -795,6 +1048,32 @@ class WorkerController {
     const wanted = new Set(names.filter((name) => Number.isInteger(this.bot.registry.blocksByName[name]?.id)))
     if (!wanted.size) throw new Error(`nenhum bloco compatível com "${resource}"`)
 
+    // Tarefa que falhou PATH_FAILED algumas vezes seguidas não repete o mesmo
+    // caminho: desiste com motivo registrado até o TTL expirar.
+    const failureKey = this.storage?.pathFailures?.key('gather', `${this.role}:${resource}`)
+    if (failureKey && this.storage.pathFailures.isBlocked(failureKey)) {
+      const entry = this.storage.pathFailures.get(failureKey)
+      return {
+        ok: false,
+        verified: false,
+        code: gather.COLLECTION_FAILURE.PATH_FAILED,
+        gathered: 0,
+        requested: count,
+        resource,
+        exhausted: true,
+        deposited: {},
+        recovery: summarizeGatherRecovery([]),
+        decision: {
+          decision: 'give_up',
+          reason: `PATH_FAILED repetido ${entry.attempts}x; nova tentativa em ${Math.max(1, Math.round((entry.blockedUntil - this.storage.pathFailures.now()) / 1000))}s`,
+          attempts: entry.attempts,
+          blockedUntil: entry.blockedUntil,
+          lastCode: entry.lastCode
+        },
+        evidence: []
+      }
+    }
+
     // gather pula blocos inalcançáveis em vez de insistir sempre no mesmo.
     const evidence = []
     const kind = [...wanted].map(worldObserver.resourceKindForBlock).find(Boolean) || null
@@ -803,6 +1082,7 @@ class WorkerController {
     const mine = (n) => gather.mineBlocks(this.bot, (name) => wanted.has(name), n, isCancelled, {
       // Wood drops may land under foliage/outside the 1.425-block pickup window.
       // These are guarded moves, not synthetic inventory credits.
+      preferInReach: isWood,
       retryPickup: isWood,
       clearLeaves: isWood,
       onAttempt: (attempt) => {
@@ -829,7 +1109,17 @@ class WorkerController {
     const code = isCancelled() ? gather.COLLECTION_FAILURE.CANCELLED
       : ok ? undefined : evidence.findLast((attempt) => attempt.code)?.code || gather.COLLECTION_FAILURE.RESOURCE_NOT_FOUND
     const recovery = summarizeGatherRecovery(evidence)
-    return { ok, verified: ok, code, gathered, requested: count, resource, exhausted: gathered < count, deposited, recovery, evidence }
+    let decision = null
+    if (!ok && !isCancelled() && failureKey && code === gather.COLLECTION_FAILURE.PATH_FAILED) {
+      decision = this.storage.pathFailures.record(failureKey, {
+        code,
+        message: evidence.findLast((attempt) => attempt.message)?.message || null,
+        alternateTargetCandidateObserved: evidence.some((attempt) => attempt.alternateTargetCandidateObserved === true)
+      })
+    } else if (ok && failureKey) {
+      this.storage.pathFailures.clear(failureKey)
+    }
+    return { ok, verified: ok, code, gathered, requested: count, resource, exhausted: gathered < count, deposited, recovery, decision, evidence }
   }
 
   // Currais construídos (com portão) em volta da base.
@@ -851,6 +1141,29 @@ class WorkerController {
       const result = await food.gatherFood(this.bot, isCancelled, { spare })
       if (!result) break
       gathered++
+    }
+    // Sem fonte no raio comum (48bl): busca larga até 128bl poupando só o
+    // mínimo por espécie. Era o loop "estoque_baixo_comida gathered:0".
+    if (gathered < count && !isCancelled()) {
+      let extra = 0
+      while (gathered < count && !isCancelled()) {
+        const result = await food.gatherFood(this.bot, isCancelled, { spare, range: 128, keepAlive: 1 })
+        if (!result) break
+        gathered++
+        extra++
+      }
+      if (extra > 0) this.logger.log(`[colônia] ${this.name} comida em busca larga: +${extra}`)
+    }
+    // Carne crua vale pouco e não regenera vida direito: cozinha antes de guardar.
+    if (!isCancelled()) {
+      for (const item of craft.rawFoods(this.bot)) {
+        if (isCancelled()) break
+        const raw = item.name
+        try {
+          const cooked = await craft.smeltItem(this.bot, raw, Math.min(item.count || 1, 64), isCancelled)
+          if (cooked > 0) this.logger.log(`[colônia] ${this.name} cozinhou ${cooked}x ${craft.smeltResult(raw) || raw}`)
+        } catch {}
+      }
     }
     const deposited = this.storage?.configured()
       ? await this.storage.depositCargo(this.bot).catch((err) => { this.logger.log(`[estoque] ${this.name} não depositou: ${err.message}`); return {} })
@@ -1125,6 +1438,92 @@ class WorkerController {
       }
     }
     return leveled
+  }
+
+  // Cerca da base: usa o mesmo kit de cercas/portão do curral, mas num
+  // perímetro quadrado em volta da base. O portão fica na face norte.
+  baseFencePlan(home, radius = 8) {
+    const r = Math.max(4, Math.min(24, Math.floor(Number(radius)) || 8))
+    const cx = Math.floor(home.x)
+    const cy = Math.floor(home.y)
+    const cz = Math.floor(home.z)
+    const points = []
+    const missing = []
+    const add = (x, z) => {
+      for (let dy = 4; dy >= -4; dy--) {
+        const here = this.bot.blockAt(new Vec3(x, cy + dy, z))
+        const below = this.bot.blockAt(new Vec3(x, cy + dy - 1, z))
+        if (!here || !below) continue
+        if (here.boundingBox !== 'empty') continue
+        if (below.boundingBox !== 'block' || /water|lava|bubble_column/.test(below.name)) continue
+        points.push({ x, y: cy + dy, z })
+        return
+      }
+      missing.push({ x, z })
+    }
+    for (let dx = -r; dx <= r; dx++) {
+      add(cx + dx, cz - r)
+      add(cx + dx, cz + r)
+    }
+    for (let dz = -r + 1; dz <= r - 1; dz++) {
+      add(cx - r, cz + dz)
+      add(cx + r, cz + dz)
+    }
+    if (missing.length || points.length !== 8 * r) {
+      throw new Error(`perímetro da base incompleto: ${points.length}/${8 * r}; faltam ${missing.length} apoios`)
+    }
+    const heights = new Map(points.map(p => [`${p.x},${p.z}`, p.y]))
+    for (const p of points) {
+      for (const [nx, nz] of [[p.x - 1, p.z], [p.x + 1, p.z], [p.x, p.z - 1], [p.x, p.z + 1]]) {
+        const neighbor = heights.get(`${nx},${nz}`)
+        if (neighbor != null && neighbor !== p.y) {
+          throw new Error('perímetro da base em alturas diferentes: nivelar terreno antes de cercar')
+        }
+      }
+    }
+    const north = points.filter((p) => p.z === cz - r).sort((a, b) => Math.abs(a.x - cx) - Math.abs(b.x - cx))
+    const gate = north[0] || points[0]
+    if (!gate) throw new Error('não achei chão firme para a cerca da base')
+    const fences = points.filter((p) => !(p.x === gate.x && p.y === gate.y && p.z === gate.z))
+    return {
+      origin: { x: cx - r, y: cy, z: cz - r },
+      size: r * 2 + 1,
+      center: { x: cx, y: cy, z: cz },
+      gate,
+      outside: { x: gate.x, y: gate.y, z: gate.z - 2 },
+      fences,
+      fenceCount: fences.length,
+      gateCount: 1
+    }
+  }
+
+  async buildBaseFence(isCancelled, radius = 8) {
+    const home = this.homeProvider?.()
+    if (!home) throw new Error('base da colônia ainda não definida')
+    const plan = this.baseFencePlan(home, radius)
+    const kit = await this.ensurePenKit(plan)
+    if (!kit) throw new Error('não consegui obter cercas e portão para a base')
+
+    let fencesPlaced = 0
+    for (const position of plan.fences) {
+      if (isCancelled()) break
+      if (await this.placeGroundItem(position, kit.fence, isCancelled)) fencesPlaced++
+    }
+    const gatePlaced = !isCancelled() && await this.placePenGate(plan, kit.gate, isCancelled)
+    const fencesVerified = plan.fences.filter(p => this.bot.blockAt(new Vec3(p.x, p.y, p.z))?.name === kit.fence).length
+    const gateVerified = this.bot.blockAt(new Vec3(plan.gate.x, plan.gate.y, plan.gate.z))?.name === kit.gate
+    const ok = !isCancelled() && gatePlaced && gateVerified && fencesVerified === plan.fenceCount
+    return {
+      ok,
+      fencesPlaced,
+      fencesVerified,
+      fencesExpected: plan.fenceCount,
+      gatePlaced: Boolean(gatePlaced),
+      gateVerified: Boolean(gateVerified),
+      radius,
+      origin: plan.origin,
+      size: plan.size
+    }
   }
 
   async buildAnimalPen(isCancelled, species = 'cow', offset = null) {
@@ -1761,7 +2160,10 @@ class WorkerController {
         let target = null
         try { target = food.findHuntableAnimal(this.bot, { spare }) } catch { target = null }
         let gathered = await hunt()
-        if (!gathered && target && !isCancelled()) (this._failedHunts ||= new Map()).set(target.id, Date.now() + FAILED_HUNT_MS)
+        if (!gathered && target && !isCancelled()) {
+          if (!this._failedHunts) this._failedHunts = new Map()
+          this._failedHunts.set(target.id, Date.now() + FAILED_HUNT_MS)
+        }
         const remembered = state.nearby?.foodRemembered
         if (!gathered && remembered && !isCancelled()) gathered = await this.huntRememberedFood(remembered, hunt, isCancelled)
         if (isCancelled()) return { ok: false, code: 'CANCELLED', cancelled: true, preparationSteps }
@@ -2062,7 +2464,7 @@ class WorkerController {
     // Escolha guiada pela memória; sem flag ou com memória vazia mantém o padrão geométrico clássico.
     const choose = () => {
       if (memory && this.memoryGuideOn()) {
-        candidates ||= this.exploreCandidates(home, radius, homeY)
+        if (!candidates) candidates = this.exploreCandidates(home, radius, homeY)
         const best = candidates.length ? memory.chooseExploreTarget(dim, candidates, this.bot.entity.position) : null
         if (best) {
           candidates = candidates.filter((c) => c !== best.candidate)
@@ -2086,7 +2488,7 @@ class WorkerController {
       for (let tries = 0; tries < 8; tries++) {
         const ground = this.surfaceAt(chosen.x, chosen.z, chosen.y)
         if (ground.ok) { chosen.y = ground.y; found = true; break }
-        if (ground.unknown) firstUnknown ||= chosen
+        if (ground.unknown && !firstUnknown) firstUnknown = chosen
         else if (memory && (ground.reason === 'water' || ground.reason === 'lava' || ground.reason === 'bubble_column')) {
           memory.markHazard(ground.reason === 'lava' ? 'lava' : 'water', dim, { x: chosen.x, y: chosen.y, z: chosen.z }, { by: this.name })
         }
@@ -2189,7 +2591,10 @@ class WorkerController {
   }
 
   ignoreThreat(entity, ms = THREAT_IGNORE_MS) {
-    if (entity?.id != null) (this._ignoredThreats ||= new Map()).set(entity.id, Date.now() + ms)
+    if (entity?.id != null) {
+      if (!this._ignoredThreats) this._ignoredThreats = new Map()
+      this._ignoredThreats.set(entity.id, Date.now() + ms)
+    }
   }
 
   threatIgnored(entity) {
@@ -2383,6 +2788,22 @@ class WorkerController {
     }
   }
 
+  // Fundo no subsolo o pathfinder desiste de rotas longas: sobe em trechos antes da viagem.
+  async climbFor(targetY, isCancelled) {
+    if (!climb.needsClimb(this.bot, targetY)) return null
+    const moves = climb.climbMovements(this.bot)
+    protectPenBlocks(moves, this.bot.registry)
+    try {
+      return await climb.climbOut(this.bot, targetY, {
+        isCancelled,
+        movements: moves,
+        log: (line) => this.logger.log?.(line.replace('[subir]', `[subir] ${this.name}`))
+      })
+    } finally {
+      if (this.workMoves) this.bot.pathfinder.setMovements(this.workMoves)
+    }
+  }
+
   async goToPoint(position, isCancelled) {
     const x = Number(position?.x)
     const y = Number(position?.y)
@@ -2390,7 +2811,8 @@ class WorkerController {
     if (![x, y, z].every(Number.isFinite)) throw new Error('posição de destino inválida')
     const target = { x: Math.floor(x), y: Math.floor(y), z: Math.floor(z) }
     const center = new Vec3(target.x + 0.5, target.y, target.z + 0.5)
-    const deadline = Date.now() + 45000
+    if (climb.needsClimb(this.bot, target.y)) await this.climbFor(target.y, isCancelled)
+    const deadline = Date.now() + Math.max(45000, travelTimeoutMs(this.bot.entity?.position, center))
     let finalDistance = null
     // GoalNear encerra usando coordenadas discretas: goto resolvido não confirma
     // o raio físico. Uma única aproximação mais curta pode corrigir esse desvio.
@@ -2421,7 +2843,7 @@ class WorkerController {
         await this.goTo(new goals.GoalNear(target.x, target.y, target.z, attempt === 0 ? 2 : 1), deadline - Date.now())
       } catch (err) {
         if (isCancelled()) return { ok: false, verified: false, cancelled: true, ...target }
-        err.code ||= 'PATH_FAILED'
+        if (!err.code) err.code = 'PATH_FAILED'
         throw err
       }
     }
@@ -2464,6 +2886,10 @@ class WorkerController {
   async returnHome(isCancelled, { verify = false } = {}) {
     const home = this.homeProvider?.()
     if (!home) throw new Error('base da colônia ainda não definida')
+    if (climb.needsClimb(this.bot, home.y)) {
+      await this.climbFor(home.y, isCancelled)
+      if (isCancelled()) return { ok: false }
+    }
     const timeoutMs = travelTimeoutMs(this.bot.entity?.position, home)
     const goal = new goals.GoalNear(Math.floor(home.x), Math.floor(home.y), Math.floor(home.z), 3)
     try {
@@ -2485,6 +2911,143 @@ class WorkerController {
       this.observeWorld()
     }
     return { ok: !isCancelled() }
+  }
+
+  // Minério profundo (missão de minérios): garante a picareta certa e desce em degraus.
+  // O ganho é medido pelo item na mochila; a carga vai para o baú no fim da tarefa.
+  // `retry: true` = interrupção passageira (fuga, vida baixa, ferramenta a caminho).
+  async mineDeepOre(task, isCancelled) {
+    const bot = this.bot
+    const names = (task.blocks || []).filter((name) => bot.registry.blocksByName[name])
+    if (!names.length || !task.item) return { ok: false, code: 'NO_BLOCKS', reason: 'minério fora do registro' }
+    const count = (name) => bot.inventory.items().filter((i) => i.name === name).reduce((sum, i) => sum + i.count, 0)
+    const has = (name) => count(name) > 0
+    const STONE_UP = ['stone_pickaxe', 'iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe']
+    const IRON_UP = ['iron_pickaxe', 'diamond_pickaxe', 'netherite_pickaxe']
+    const cancelled = () => ({ ok: false, code: 'CANCELLED', cancelled: true, retry: true, reason: 'interrompido' })
+
+    // Vida baixa: come o que tiver; se continuar baixa, descansa antes de descer.
+    // Sem comida a fome não passa de 18 e a vida não volta: caça/colhe algo primeiro.
+    if (bot.health < 10) {
+      if (!food.hasFood(bot)) {
+        await food.gatherFood(bot, isCancelled).catch((err) => this.logger.log?.(`[minérios] ${this.name} comida: ${err.message}`))
+        if (isCancelled()) return cancelled()
+      }
+      await this.eat?.()?.catch?.(() => {})
+      if (bot.health < 10) return { ok: false, code: 'LOW_HEALTH', retry: true, memberIssue: true, reason: `vida ${Math.round(bot.health)}/20` }
+    }
+
+    await this.ensureRoleTool().catch((err) => this.logger.log?.(`[minérios] ${this.name} picareta: ${err.message}`))
+    if (isCancelled()) return cancelled()
+    if (!STONE_UP.some(has)) {
+      // Picareta de pedra: 3 pedregulhos + 2 gravetos; sem madeira, busca troncos.
+      await this.fetchWood(isCancelled)
+      if (isCancelled()) return cancelled()
+      await craft.craftItem(bot, 'stone_pickaxe', 1, isCancelled).catch((err) => this.logger.log?.(`[minérios] ${this.name} picareta de pedra: ${err.message}`))
+      if (isCancelled()) return cancelled()
+    }
+    if (task.tool === 'stone' && !STONE_UP.some(has)) return { ok: false, code: 'NO_TOOL', retry: true, reason: 'sem picareta de pedra' }
+    if (task.tool === 'iron' && !IRON_UP.some(has)) {
+      const made = await this.makeIronPickaxe(isCancelled)
+      if (isCancelled()) return cancelled()
+      if (!made) return { ok: false, code: 'NO_TOOL', retry: true, reason: 'sem picareta de ferro' }
+    }
+    // Picareta de pedra de reserva para a escada (poupa a de ferro); só se já tiver material.
+    if (task.tool === 'iron' && !has('stone_pickaxe') && count('cobblestone') + count('cobbled_deepslate') >= 3 && this.hasWood()) {
+      await craft.craftItem(bot, 'stone_pickaxe', 1, isCancelled).catch(() => {})
+      if (isCancelled()) return cancelled()
+    }
+
+    const before = count(task.item)
+    const need = Math.max(1, Number(task.count) || 1)
+    this.logger.log?.(`[minérios] ${this.name} descendo para ${task.item} (faltam ${need})`)
+    const res = await deepmine.mineDeep(bot, {
+      names, item: task.item, target: before + need, isCancelled, floor: -58, maxSteps: task.maxSteps || 200
+    }).catch((err) => ({ ok: false, reason: err.message }))
+    const gained = count(task.item) - before
+    this.logger.log?.(`[minérios] ${this.name} ${task.item}: +${gained} (passos ${res?.steps ?? '?'}, ${isCancelled() ? 'interrompido' : res?.reason || 'ok'})`)
+    if (isCancelled() && gained <= 0) return cancelled()
+    return { ok: gained >= need, item: task.item, gained, steps: res?.steps ?? 0, reason: res?.reason || null }
+  }
+
+  // Madeira para gravetos: no subsolo não há árvore, então tenta por perto e, se
+  // não achar, sobe até a base (superfície) e corta lá. Junta um pouco a mais
+  // para as próximas picaretas (a de ferro quebra depois de ~250 usos).
+  hasWood() {
+    return this.bot.inventory.items().some((i) => /_(log|planks|stem)$/.test(i.name)) ||
+      this.bot.inventory.items().filter((i) => i.name === 'stick').reduce((sum, i) => sum + i.count, 0) >= 2
+  }
+
+  async fetchWood(isCancelled, logs = 4) {
+    if (this.hasWood()) return true
+    await this.gatherBlocks('madeira', logs, isCancelled).catch(() => null)
+    if (this.hasWood() || isCancelled()) return this.hasWood()
+    if (!this.homeProvider?.()) return false
+    this.logger.log?.(`[minérios] ${this.name} sem madeira aqui; subindo até a base para cortar árvore`)
+    await this.returnHome(isCancelled, { verify: true }).catch((err) => this.logger.log?.(`[minérios] ${this.name} subir: ${err.message}`))
+    if (isCancelled()) return false
+    await this.gatherBlocks('madeira', logs, isCancelled).catch((err) => this.logger.log?.(`[minérios] ${this.name} madeira na base: ${err.message}`))
+    if (this.hasWood() || isCancelled()) return this.hasWood()
+    // Nenhuma árvore perto da base: vai até a mais próxima que dá para ver (ou uma floresta lembrada).
+    const target = this.farWood()
+    if (!target) return false
+    this.logger.log?.(`[minérios] ${this.name} indo cortar árvore em ${Math.floor(target.x)},${Math.floor(target.y)},${Math.floor(target.z)}`)
+    const goal = new goals.GoalNear(Math.floor(target.x), Math.floor(target.y), Math.floor(target.z), 3)
+    await this.goTo(goal, travelTimeoutMs(this.bot.entity?.position, target)).catch((err) => this.logger.log?.(`[minérios] ${this.name} até a árvore: ${err.message}`))
+    if (isCancelled()) return false
+    await this.gatherBlocks('madeira', logs, isCancelled).catch((err) => this.logger.log?.(`[minérios] ${this.name} madeira longe: ${err.message}`))
+    // Árvore que não rendeu (caminho recusado, área protegida): não volta nela.
+    if (!this.hasWood() && !isCancelled()) {
+      if (!this._unreachableWood) this._unreachableWood = new Set()
+      this._unreachableWood.add(`${Math.floor(target.x)},${Math.floor(target.y)},${Math.floor(target.z)}`)
+    }
+    return this.hasWood()
+  }
+
+  // Tronco mais próximo num raio grande (chunks carregados), ou região de madeira da memória do mundo.
+  farWood(maxDistance = FAR_WOOD_RANGE) {
+    const bot = this.bot
+    const ids = (bot.registry?.blocksArray || []).filter((b) => /_(log|stem)$/.test(b.name)).map((b) => b.id)
+    // A árvore inteira (e a área, se for protegida) fica de lado, não só o tronco que falhou.
+    const bad = [...(this._unreachableWood || [])].map((k) => k.split(',').map(Number))
+    const isBad = (p) => bad.some(([x, y, z]) => Math.hypot(p.x - x, p.y - y, p.z - z) <= UNREACHABLE_WOOD_RADIUS)
+    const seen = ids.length && typeof bot.findBlocks === 'function'
+      ? (bot.findBlocks({ matching: ids, maxDistance, count: 64 }) || []).find((p) => !isBad(p))
+      : null
+    if (seen) return seen
+    const from = bot.entity?.position
+    const known = from && this.worldMemory?.suggest?.('wood', worldObserver.dimensionOf(bot), from, { limit: 1 })?.[0]?.place
+    return known ? { x: known.x, y: known.y, z: known.z } : null
+  }
+
+  // Ferro bruto (mochila ou baú) -> fornalha -> lingotes -> picareta de ferro.
+  async makeIronPickaxe(isCancelled) {
+    const bot = this.bot
+    const count = (name) => bot.inventory.items().filter((i) => i.name === name).reduce((sum, i) => sum + i.count, 0)
+    try {
+      if (count('iron_ingot') < 3 && count('raw_iron') < 3 - count('iron_ingot') && this.storage?.configured()) {
+        await this.storage.withdraw(bot, 'iron_ingot', 3).catch(() => 0)
+        if (count('iron_ingot') < 3) await this.storage.withdraw(bot, 'raw_iron', 3 - count('iron_ingot')).catch(() => 0)
+      }
+      if (count('iron_ingot') + count('raw_iron') < 3) return false
+      // Madeira primeiro: vira gravetos e, sem carvão, também serve de combustível.
+      if (!(await this.fetchWood(isCancelled))) {
+        this.logger.log?.(`[minérios] ${this.name} picareta de ferro: sem madeira para gravetos`)
+        return false
+      }
+      if (isCancelled()) return false
+      if (count('iron_ingot') < 3) {
+        if (!bot.inventory.items().some((i) => /_(log|planks)$|^coal$|^charcoal$/.test(i.name)) && this.storage?.configured()) {
+          await this.storage.withdrawFirst(bot, ['coal', 'charcoal', 'oak_planks', 'oak_log'], 2).catch(() => 0)
+        }
+        await craft.smeltItem(bot, 'raw_iron', 3 - count('iron_ingot'), isCancelled)
+      }
+      if (isCancelled()) return false
+      await craft.craftItem(bot, 'iron_pickaxe', 1, isCancelled)
+    } catch (err) {
+      this.logger.log?.(`[minérios] ${this.name} picareta de ferro: ${err.message}`)
+    }
+    return count('iron_pickaxe') > 0
   }
 
   async ensureRoleTool() {
@@ -2529,8 +3092,59 @@ class WorkerController {
     return { ok: withdrawn > 0, item, withdrawn, requested: count }
   }
 
+  async createStorageChest() {
+    const bot = this.bot
+    if (!bot.entity?.position) throw new Error('posição do worker indisponível para criar baú')
+    if (!bot.inventory.items().some((item) => item.name === 'chest')) {
+      if (!this.production) throw new Error('sem baú no inventário e produção indisponível')
+      await this.production.craftInternal(bot, 'chest', 1)
+    }
+    const chestItem = bot.inventory.items().find((item) => item.name === 'chest')
+    if (!chestItem) throw new Error('não consegui fabricar um baú')
+
+    const origin = bot.entity.position.floored()
+    const spots = []
+    for (let radius = 1; radius <= 4; radius++) {
+      for (let dx = -radius; dx <= radius; dx++) {
+        for (let dz = -radius; dz <= radius; dz++) {
+          if (Math.max(Math.abs(dx), Math.abs(dz)) !== radius) continue
+          for (const dy of [0, 1, -1]) {
+            const position = origin.offset(dx, dy, dz)
+            const floor = bot.blockAt(position.offset(0, -1, 0))
+            const here = bot.blockAt(position)
+            const above = bot.blockAt(position.offset(0, 1, 0))
+            if (floor?.boundingBox !== 'block' || !here || !above) continue
+            if ((here.name !== 'air' && here.boundingBox !== 'empty') ||
+                (above.name !== 'air' && above.boundingBox !== 'empty')) continue
+            spots.push({ position, floor })
+          }
+        }
+      }
+      if (spots.length) break
+    }
+    if (!spots.length) throw new Error('não achei um lugar livre e seguro para colocar o baú')
+
+    const { position, floor } = spots[0]
+    await this.goTo(new goals.GoalNear(position.x, position.y, position.z, 3), 10000)
+    await bot.equip(chestItem, 'hand')
+    await bot.lookAt(position.offset(0.5, 0.5, 0.5), true)
+    await bot.placeBlock(floor, new Vec3(0, 1, 0))
+    await sleep(300)
+    const placed = bot.blockAt(position)
+    if (placed?.name !== 'chest' && placed?.name !== 'barrel') throw new Error('o baú não apareceu depois de colocado')
+    this.logger.log?.(`[estoque] ${this.name} criou baú local em ${position.x},${position.y},${position.z}`)
+    return placed.position
+  }
+
   async depositCargo() {
-    if (!this.storage?.configured()) throw new Error('estoque central não configurado')
+    if (!this.storage) throw new Error('gerenciador de estoque indisponível')
+    if (typeof this.storage.ensureConfigured === 'function') {
+      const hadStorage = this.storage.configured()
+      await this.storage.ensureConfigured(this.bot, () => this.createStorageChest())
+      if (!hadStorage) this.onStorageConfigured?.(this.storage.getPosition())
+    } else if (!this.storage.configured?.()) {
+      throw new Error('estoque central não configurado')
+    }
     const deposited = await this.storage.depositCargo(this.bot)
     return { ok: true, deposited }
   }
@@ -2849,6 +3463,34 @@ class WorkerController {
       await this.storage.withdrawBuildingMaterial(this.bot, required - available)
       materials = this.buildingMaterials()
       available = materials.reduce((sum, item) => sum + item.count, 0)
+    }
+    // Base inicial: se o estoque ainda não tem pedra suficiente, retira toras
+    // do próprio baú e fabrica tábuas. Coletar madeira no meio de mobs matou o
+    // construtor antes de a casa começar (visto no servidor real).
+    if (available < required && this.storage?.configured()) {
+      let logName = this.bot.inventory.items()
+        .filter((item) => /_(log|stem)$/.test(item.name))
+        .sort((a, b) => b.count - a.count)[0]?.name
+      if (!logName) {
+        const stock = Object.keys(this.storage.cachedSummary() || {})
+          .filter((name) => /_(log|stem)$/.test(name))
+          .sort((a, b) => Number(this.storage.cachedSummary()[b] || 0) - Number(this.storage.cachedSummary()[a] || 0))[0]
+        if (stock) {
+          const needLogs = Math.ceil((required - available) / 4)
+          await this.storage.withdraw(this.bot, stock, needLogs).catch(() => 0)
+          logName = stock
+        }
+      }
+      if (logName) {
+        const planks = logName.replace(/_(log|stem)$/, '_planks')
+        try {
+          await craft.craftItem(this.bot, planks, required - available, isCancelled)
+          materials = this.buildingMaterials()
+          available = materials.reduce((sum, item) => sum + item.count, 0)
+        } catch (err) {
+          console.log(`[obra] não consegui tábuas para a casa: ${err.message}`)
+        }
+      }
     }
     if (available < required) {
       throw new Error(`preciso de ${required} blocos de construção; tenho ${available}`)
