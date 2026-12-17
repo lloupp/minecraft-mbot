@@ -132,3 +132,38 @@ test('quem está fazendo o baú não trava guardando a madeira no meio', async (
   assert.equal(got.granite, 20)
   assert.equal(w.bot.inventory.items().find((i) => i.name === 'oak_log').count, 3)
 })
+
+test('materiais do baú novo: retira madeira em quantidade parcial do estoque', async () => {
+  const w = world(100)
+  w.chests.set('0,64,0', [
+    { name: 'oak_planks', type: 10, count: 2 },
+    { name: 'oak_log', type: 11, count: 1 }
+  ])
+  const { storage } = storageFor(w)
+  const ok = await storage.ensureChestMaterials(w.bot)
+  const counts = Object.fromEntries(w.bot.inventory.items().map((item) => [item.name, item.count]))
+  assert.equal(counts.oak_planks, 2)
+  assert.equal(counts.oak_log, 1)
+  assert.equal(ok, false, '2 tábuas + 1 tronco = 6 de madeira, ainda faltam 2')
+})
+
+test('materiais do baú novo: usa baú já guardado no estoque', async () => {
+  const w = world(100)
+  w.chests.set('0,64,0', [{ name: 'chest', type: 20, count: 1 }])
+  const { storage } = storageFor(w)
+  assert.equal(await storage.ensureChestMaterials(w.bot), true)
+  assert.ok(w.bot.inventory.items().some((item) => item.name === 'chest'))
+})
+
+test('materiais do baú novo: aproveita mesa guardada e completa as tábuas', async () => {
+  const w = world(100)
+  w.chests.set('0,64,0', [
+    { name: 'crafting_table', type: 21, count: 1 },
+    { name: 'oak_planks', type: 10, count: 8 }
+  ])
+  const { storage } = storageFor(w)
+  assert.equal(await storage.ensureChestMaterials(w.bot), true)
+  const counts = Object.fromEntries(w.bot.inventory.items().map((item) => [item.name, item.count]))
+  assert.equal(counts.crafting_table, 1)
+  assert.equal(counts.oak_planks, 8)
+})

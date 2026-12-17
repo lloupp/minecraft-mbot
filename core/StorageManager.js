@@ -1,8 +1,11 @@
 const { goals } = require('mineflayer-pathfinder')
 const { Vec3 } = require('vec3')
 const { PathFailureLedger } = require('./PathFailureLedger')
+const climb = require('../lib/climb')
 
 const CONTAINER_NAMES = ['chest', 'trapped_chest', 'barrel']
+const PLANKS = ['oak_planks', 'spruce_planks', 'birch_planks', 'jungle_planks', 'acacia_planks', 'dark_oak_planks', 'mangrove_planks', 'cherry_planks']
+const LOGS = ['oak_log', 'spruce_log', 'birch_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log']
 const MAX_EXTRAS = 16
 const NEAR_PRIMARY = 8
 
@@ -187,6 +190,11 @@ class StorageManager {
     return this.position ? { ...this.position } : null
   }
 
+  // Último estoque lido do baú (sem abrir o container de novo).
+  cachedStock() {
+    return { ...this._snapshot }
+  }
+
   findNearby(bot, maxDistance = 8) {
     const ids = CONTAINER_NAMES
       .map((name) => bot.registry?.blocksByName?.[name]?.id)
@@ -252,6 +260,13 @@ class StorageManager {
 
   async goNear(bot, position, timeoutMs = null) {
     if (!bot.pathfinder) throw new Error('pathfinder indisponível')
+    // Fundo no subsolo o pathfinder desiste de rotas longas até o baú. Sobe em
+    // trechos antes, como já faz o goToPoint dos comandos !ir/!voltar.
+    if (climb.needsClimb(bot, position.y)) {
+      try {
+        await climb.climbOut(bot, position.y)
+      } catch { /* sem subida: o goto abaixo ainda tenta */ }
+    }
     // PATH_FAILED repetido não vira loop: consulta o registro antes de gastar o
     // timeout de 30 s..6 min no mesmo caminho.
     const failureKey = this.pathFailures?.key('storage', position)
@@ -289,6 +304,12 @@ class StorageManager {
         bot.pathfinder.goto(new goals.GoalNear(position.x, position.y, position.z, 2)),
         timeout
       ])
+      // mineflayer-pathfinder resolve goto com caminho vazio mesmo quando o
+      // destino não foi alcançado. Confirmar a posição evita abrir o baú a 60
+      // blocos de distância (visto em jogo no fundo da mina).
+      const here = bot.entity?.position
+      const left = here ? Math.hypot(here.x - position.x, here.y - position.y, here.z - position.z) : 0
+      if (left > 3) throw new Error(`não cheguei ao estoque (${Math.round(left)} blocos de distância)`)
       if (failureKey) this.pathFailures.clear(failureKey)
     } catch (err) {
       if (failureKey && !/cancelad/i.test(err?.message || '')) {
@@ -358,6 +379,8 @@ class StorageManager {
           // A mensagem original (inclusive windowOpen timeout) continua sendo
           // propagada: os dados extras permitem separar alcance, obstrução,
           // sneak e janela já aberta sem atribuir causa não comprovada.
+          // Não repetir: uma abertura atrasada poderia chegar durante a segunda
+          // tentativa e abrir o baú duas vezes (coberto por physical-interaction).
           const diagnostic = {
             worker: bot.username || null,
             error: error?.message || String(error),
@@ -529,6 +552,37 @@ class StorageManager {
     } finally {
       this._expandPromise = null
     }
+  }
+
+  // Material para um baú novo quando o central enche: usa um baú guardado,
+  // aproveita a mesa (do estoque ou por perto) e retira a madeira que falta em
+  // quantidades parciais. Devolve true quando já existe baú ou madeira suficiente.
+  async ensureChestMaterials(bot, { planks = 8 } = {}) {
+    const items = () => bot.inventory.items()
+    const hasChest = () => items().some((item) => item.name === 'chest')
+    const wood = () => items()
+      .filter((item) => /_(planks|log|stem)$/.test(item.name))
+      .reduce((sum, item) => sum + item.count * (/_planks$/.test(item.name) ? 1 : 4), 0)
+    if (hasChest()) return true
+    await this.withdraw(bot, 'chest', 1).catch(() => 0)
+    if (hasChest()) return true
+
+    const tableId = bot.registry?.blocksByName?.crafting_table?.id
+    const hasTable = items().some((item) => item.name === 'crafting_table') ||
+      (tableId != null && Boolean(bot.findBlock?.({ matching: tableId, maxDistance: 16 })))
+    if (!hasTable) await this.withdraw(bot, 'crafting_table', 1).catch(() => 0)
+
+    for (const name of PLANKS) {
+      const missing = planks - Math.min(planks, wood())
+      if (missing <= 0) break
+      await this.withdraw(bot, name, missing).catch(() => 0)
+    }
+    for (const name of LOGS) {
+      const missing = planks - Math.min(planks, wood())
+      if (missing <= 0) break
+      await this.withdraw(bot, name, Math.ceil(missing / 4)).catch(() => 0)
+    }
+    return hasChest() || wood() >= planks
   }
 
   reserveFor(bot, item) {

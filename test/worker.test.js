@@ -107,7 +107,9 @@ test('WorkerController interrompe a tarefa e foge ao apanhar de creeper', async 
   assert.equal(worker.currentTask, null)
   assert.equal(worker.isIdle(), false)
   await sleep(10)
-  assert.equal(bot.pathfinder.goal?.constructor?.name, 'GoalInvert')
+  // Fuga tem destino seco longe da ameaça (não GoalInvert cego): x negativo, longe do creeper em x=2.
+  assert.equal(bot.pathfinder.goal?.constructor?.name, 'GoalNear')
+  assert.ok(bot.pathfinder.goal.x < -10)
 
   worker.cancel() // encerra a fuga sem esperar os 4s
   await sleep(250)

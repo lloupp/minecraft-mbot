@@ -8,7 +8,7 @@ const vm = require('node:vm')
 function harness(initialMode = 'ficar', cargo = []) {
   const source = fs.readFileSync(path.join(__dirname, '../index.js'), 'utf8')
   const start = source.indexOf('  async function runTask(')
-  const end = source.indexOf('  function autonomyStep()', start)
+  const end = source.indexOf('  function autonomyStep(', start)
   const goals = []
   const context = vm.createContext({
     mode: initialMode, taskId: 0, taskName: null, taskResumeMode: 'seguir', autonomous: false,

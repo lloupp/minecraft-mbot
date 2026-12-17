@@ -43,9 +43,22 @@ test('chegada com sucesso limpa a falha anterior', async () => {
   storage.pathFailures.record(key)
   assert.equal(storage.pathFailures.isBlocked(key), false)
 
-  bot.pathfinder.goto = async () => {}
+  bot.pathfinder.goto = async () => { bot.entity.position = { x: 10, y: 64, z: 10 } }
   await storage.goNear(bot, { x: 10, y: 64, z: 10 }, 50)
   assert.equal(storage.pathFailures.get(key), null)
+})
+
+test('goto que resolve sem sair do lugar não conta como chegada', async () => {
+  const storage = new StorageManager()
+  storage.setPosition({ x: 10, y: 64, z: 10 })
+  const bot = fakeBot()
+  // mineflayer-pathfinder resolve goto com caminho vazio mesmo sem andar.
+  bot.pathfinder.goto = async () => {}
+  await assert.rejects(
+    () => storage.goNear(bot, { x: 10, y: 64, z: 10 }, 50),
+    /não cheguei ao estoque/
+  )
+  assert.equal(storage.pathFailures.summary().tracked, 1)
 })
 
 test('estado do registro de falhas sobrevive a reinício (snapshot/restore)', () => {

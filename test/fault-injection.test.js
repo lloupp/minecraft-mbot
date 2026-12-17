@@ -7,7 +7,7 @@ const vm = require('node:vm')
 const source = fs.readFileSync(path.join(__dirname, '../index.js'), 'utf8')
 const START = source.indexOf('  async function runTask(')
 assert.ok(START > 0, 'runTask declaration must exist')
-const END = source.indexOf('  function autonomyStep()', START)
+const END = source.indexOf('  function autonomyStep(', START)
 assert.ok(END > START, 'autonomyStep boundary must follow runTask')
 const SLICE = source.slice(START, END)
 

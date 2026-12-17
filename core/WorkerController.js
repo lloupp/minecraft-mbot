@@ -22,6 +22,9 @@ const worldObserver = require('../lib/world-observer')
 const { STATUS: MEMORY_STATUS } = require('../lib/world-memory')
 const { preparationRadius, executePreparationStep, preparationDispatchTask, preparationIntegrationPreflight, preparationIntegrationTask, preparationStateSnapshot } = require('../lib/forced-preparation')
 const { isEquipment } = require('./StorageManager')
+const unstick = require('../lib/unstick')
+const { applyBaritoneProfile } = require('../lib/baritone-movements')
+const { movementProfileFor, leashRadiusFor, clampToLeash, horizontalDistance, bestArmorBySlot } = require('../lib/swarm-roles')
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -175,11 +178,10 @@ class WorkerController {
 
     bot.once('spawn', () => {
       this.workMoves = new Movements(bot)
-      // Navegação não escava atalhos (nem pedra à mão, nem construções).
+      // Perfil de movimento estilo Baritone/MinePilot por papel (minerador
+      // tunela, construtor anda de andaime barato, resto anda em superfície).
       // Coleta e obras continuam cavando explicitamente com bot.dig.
-      // Exceção: o minerador precisa cavar até o minério; sem isso ele via
-      // candidatos de ferro mas o pathfinder falhava (PATH_FAILED).
-      this.workMoves.canDig = this.role === 'minerador'
+      applyBaritoneProfile(this.workMoves, movementProfileFor(this.role))
       // Subir empilhando blocos (terra/pedregulho do próprio inventário) é o único
       // jeito de sair de um poço 1x1 que o worker cavou minerando para baixo.
       this.workMoves.allow1by1towers = true
@@ -195,6 +197,8 @@ class WorkerController {
       protectPenBlocks(this.penMoves, bot.registry)
       bot.pathfinder.setMovements(this.workMoves)
       bot.pathfinder.tickTimeout = PATH_TICK_MS
+      this.logger.log(`[colônia] ${this.name} movimento=${this.workMoves.profileName} coleira=${leashRadiusFor(this.role)}bl`)
+      this.equipBestArmor().catch(() => {})
       bot.pathfinder.thinkTimeout = PATH_THINK_MS
       this.state = 'ocioso'
       this.survivalTimer = setInterval(() => this.survivalTick(), 1000)
@@ -249,7 +253,205 @@ class WorkerController {
     }
     const needsFood = this.bot.food <= HUNGRY || (this.bot.food < 18 && this.bot.health < 20)
     if (needsFood && !this.bot.targetDigBlock) this.eat()
+    if (needsFood) this.emergencyFeedTick()
+    this.oxygenTick()
+    // Noite: sem protocolo, o worker apanha em loop de fuga até morrer
+    // (visto no Minecraft: esqueletos/phantoms na base, 10dez). Subterrâneo
+    // (y<35) já é abrigo natural — não arranca o minerador de lá.
+    if (!this._nightBusy && Date.now() >= (this._nextNightAt || 0) && night.isNight(this.bot) && this.bot.entity.position.y >= 35) {
+      this.nightProtocol().catch((err) => this.logger.log(`[colônia] ${this.name} noite: ${err.message}`))
+      return
+    }
+    this.recoverDropsTick()
+    this.armorTick()
+    this.leashTick()
     this.progressTick()
+  }
+
+  // Fome + machucado sem comida na mochila: pega no baú; sem baú suprido,
+  // caça em busca larga. Sem isso o worker ficava horas com HP baixo
+  // esperando a tarefa de comida de outro papel (visto: artesão HP 6, 10dez).
+  emergencyFeedTick() {
+    if (this.eating || this.defending || this._nightBusy || food.hasFood(this.bot)) return
+    const now = Date.now()
+    if (now < (this._nextEmergencyFeedAt || 0)) return
+    this._nextEmergencyFeedAt = now + 45000
+    this.emergencyFeed().catch(() => {})
+  }
+
+  async emergencyFeed() {
+    const bot = this.bot
+    // Assume o controle como o defend(): sem cancelar a tarefa atual, o
+    // pathfinder dos dois briga pelo goal e a caça nunca conclui (visto:
+    // artesão HP 1, fome 0, caçadas silenciosas sem resultado, 10dez).
+    this.cancel()
+    this.defending = true
+    this.state = 'defendendo'
+    const version = this.taskVersion
+    const isCancelled = () => version !== this.taskVersion
+    try {
+      if (this.storage?.configured()) {
+        const cached = this.storage.cachedStock?.() || {}
+        const candidates = ['cooked_beef', 'cooked_porkchop', 'cooked_mutton', 'cooked_chicken', 'bread', 'baked_potato', 'apple', 'carrot', 'potato', 'cooked_cod', 'cooked_salmon', 'cake']
+          .filter((name) => (cached[name] || 0) > 0)
+        for (const name of candidates) {
+          if (isCancelled()) break
+          try {
+            await this.storage.withdraw(bot, name, 3)
+            this.logger.log(`[colônia] ${this.name} pegou ${name} no estoque (emergência)`)
+            break
+          } catch {}
+        }
+      }
+      if (!food.hasFood(bot) && !isCancelled()) {
+        const pens = this.builtPens()
+        const spare = (e) => pens.some((plan) => pointInsidePen(e.position, plan))
+        const got = await food.gatherFood(bot, isCancelled, { spare, range: 128, keepAlive: 1 }).catch(() => null)
+        if (got) this.logger.log(`[colônia] ${this.name} emergência: ${got}`)
+      }
+      if (food.hasFood(bot) && !isCancelled()) await this.eat()
+    } finally {
+      this.defending = false
+      if (!isCancelled()) {
+        this.state = 'ocioso'
+        bot.pathfinder?.setGoal(null)
+      }
+    }
+  }
+
+  // Oxigênio acabando (fuga entrou na água): sobe pra respirar antes de afogar.
+  oxygenTick() {
+    const bot = this.bot
+    if (bot.oxygenLevel == null || bot.oxygenLevel > 6 || !bot.entity?.isInWater) return
+    const now = Date.now()
+    if (now < (this._nextSwimUpAt || 0)) return
+    this._nextSwimUpAt = now + 3000
+    unstick.swimUp(bot, { isCancelled: () => false }).catch(() => {})
+  }
+
+  // Protocolo noturno do worker: cama ou abrigo cavado até amanhecer
+  // (night.spendNight, o mesmo do bot principal). Durante a noite o worker
+  // fica 'abrigando' e a colônia não distribui tarefa pra ele.
+  async nightProtocol() {
+    if (this._nightBusy) return
+    this._nightBusy = true
+    this.cancel()
+    this.defending = true
+    this.state = 'abrigando'
+    const version = this.taskVersion
+    const isCancelled = () => version !== this.taskVersion
+    try {
+      await this.eat().catch(() => {})
+      const result = await night.spendNight(this.bot, isCancelled, { say: () => {} })
+      this.logger.log(`[colônia] ${this.name} noite: ${result || 'abrigo'}`)
+    } catch (err) {
+      this.logger.log(`[colônia] ${this.name} abrigo noturno falhou: ${err.message}`)
+      // Fallback: cava a toca no próprio pé em vez de repetir o spot inalcançável.
+      try {
+        if (!isCancelled()) {
+          const spot = this.bot.entity.position.floored()
+          const lid = await night.digShelter(this.bot, spot, isCancelled)
+          while (night.nightFalling(this.bot) && !isCancelled()) await sleep(2000)
+          if (!isCancelled()) {
+            if (!(await night.leaveShelter(this.bot, lid, spot.offset(0, 1, 0)))) await night.leaveShelter(this.bot, lid, spot.offset(0, 1, 0))
+            this.logger.log(`[colônia] ${this.name} noite: abrigo no pé`)
+          }
+        }
+      } catch (fbErr) {
+        this.logger.log(`[colônia] ${this.name} abrigo no pé falhou: ${fbErr.message}`)
+        this._nextNightAt = Date.now() + 30000
+      }
+    } finally {
+      this._nightBusy = false
+      this.defending = false
+      if (!isCancelled()) {
+        this.state = 'ocioso'
+        this.bot.pathfinder?.setGoal(null)
+      }
+    }
+  }
+
+  // Depois de renascer, volta ao local da morte e recolhe o que dropou
+  // (some em ~5 min no servidor). Uma tentativa por morte, só ocioso e de dia.
+  recoverDropsTick() {
+    const rec = this._deathDrops
+    if (!rec || this._recoverBusy) return
+    if (Date.now() - rec.at > 4 * 60 * 1000) { this._deathDrops = null; return }
+    if (this.state !== 'ocioso' || this.currentTask) return
+    const dist = this.bot.entity.position.distanceTo(rec.position)
+    if (dist > 160) { this._deathDrops = null; return }
+    this._deathDrops = null
+    this.recoverDeathDrops(rec).catch(() => {})
+  }
+
+  async recoverDeathDrops(rec) {
+    this._recoverBusy = true
+    this.cancel()
+    this.defending = true
+    this.state = 'recuperando'
+    const version = this.taskVersion
+    const isCancelled = () => version !== this.taskVersion
+    const before = this.bot.inventory?.items?.().reduce((sum, i) => sum + i.count, 0) || 0
+    try {
+      await food.collectDrops(this.bot, rec.position, isCancelled, { timeoutMs: 60000, radius: 10 })
+      const after = this.bot.inventory?.items?.().reduce((sum, i) => sum + i.count, 0) || 0
+      this.logger.log(`[colônia] ${this.name} recuperou ${Math.max(0, after - before)} item(ns) da morte anterior`)
+    } catch (err) {
+      this.logger.log(`[colônia] ${this.name} recuperação falhou: ${err.message}`)
+    } finally {
+      this._recoverBusy = false
+      this.defending = false
+      if (!isCancelled()) {
+        this.state = 'ocioso'
+        this.bot.pathfinder?.setGoal(null)
+      }
+    }
+  }
+
+  // Reflexo do enxame do Jesse: veste sozinho a melhor armadura que já tem.
+  // Sem isso o worker tomava flechada de esqueleto de couro/nu enquanto
+  // trabalhava (visto no lenhador). Throttle de 30s; equipar só o que mudou.
+  armorTick() {
+    const now = Date.now()
+    if (now < (this._nextArmorAt || 0)) return
+    this._nextArmorAt = now + 30000
+    this.equipBestArmor().catch(() => {})
+  }
+
+  async equipBestArmor() {
+    const bot = this.bot
+    if (!bot.entity || bot.health <= 0 || this.defending) return
+    const items = bot.inventory?.items?.() || []
+    const best = bestArmorBySlot(items.map((i) => i.name))
+    this._wornArmor = this._wornArmor || {}
+    for (const [dest, name] of Object.entries(best)) {
+      if (this._wornArmor[dest] === name) continue
+      const item = items.find((i) => i.name === name)
+      if (!item) continue
+      try {
+        await bot.equip(item, dest)
+        this._wornArmor[dest] = name
+        this.logger.log(`[colônia] ${this.name} vestiu ${name} (${dest})`)
+      } catch {}
+    }
+  }
+
+  // Coleira territorial do Jesse: worker ocioso longe demais da base volta
+  // sozinho pra dentro do raio do seu papel. Trabalhando, ninguém interrompe.
+  leashTick() {
+    const bot = this.bot
+    const radius = leashRadiusFor(this.role)
+    if (!radius || !bot.entity || this.state !== 'ocioso' || this.defending || this.eating) return
+    const anchor = this.homeProvider?.()
+    if (!anchor) return
+    const dist = horizontalDistance(bot.entity.position, anchor)
+    if (dist == null || dist <= radius) return
+    const now = Date.now()
+    if (now < (this._nextLeashAt || 0)) return
+    this._nextLeashAt = now + 60000
+    const target = clampToLeash(bot.entity.position, anchor, radius)
+    this.logger.log(`[colônia] ${this.name} fora da coleira (${Math.round(dist)}bl > ${radius}bl); voltando`)
+    try { bot.pathfinder.setGoal(new goals.GoalNear(target.x, target.y, target.z, 2)) } catch {}
   }
 
   // Vigia genérico de falta de progresso: não decide nada sobre o jogo, só registra o que o worker fazia e o libera
@@ -447,7 +649,25 @@ class WorkerController {
   }
 
   async flee(threat, isCancelled) {
-    this.bot.pathfinder.setGoal(new goals.GoalInvert(new goals.GoalFollow(threat, FLEE_DISTANCE)), true)
+    // Longe da ameaça, mas sem cair na água: destino molhado vira afogamento
+    // (visto no Minecraft: construtor/artesão afogados fugindo, 10dez).
+    let dest = null
+    try {
+      const pos = this.bot.entity.position
+      const dx = pos.x - threat.position.x
+      const dz = pos.z - threat.position.z
+      const len = Math.hypot(dx, dz) || 1
+      const tx = Math.round(pos.x + (dx / len) * FLEE_DISTANCE)
+      const tz = Math.round(pos.z + (dz / len) * FLEE_DISTANCE)
+      const block = this.bot.blockAt(new Vec3(tx, Math.floor(pos.y), tz))
+      if (!block || (block.name !== 'water' && block.name !== 'lava')) dest = { x: tx, y: pos.y, z: tz }
+    } catch {}
+    if (!dest) {
+      const dry = this.dryLand(24)
+      if (dry) dest = { x: dry.x, y: dry.y, z: dry.z }
+    }
+    if (dest) this.bot.pathfinder.setGoal(new goals.GoalNear(dest.x, dest.y, dest.z, 2), true)
+    else this.bot.pathfinder.setGoal(new goals.GoalInvert(new goals.GoalFollow(threat, FLEE_DISTANCE)), true)
     const until = Date.now() + FLEE_MS
     while (Date.now() < until && !isCancelled()) await sleep(200)
   }
@@ -919,6 +1139,29 @@ class WorkerController {
       const result = await food.gatherFood(this.bot, isCancelled, { spare })
       if (!result) break
       gathered++
+    }
+    // Sem fonte no raio comum (48bl): busca larga até 128bl poupando só o
+    // mínimo por espécie. Era o loop "estoque_baixo_comida gathered:0".
+    if (gathered < count && !isCancelled()) {
+      let extra = 0
+      while (gathered < count && !isCancelled()) {
+        const result = await food.gatherFood(this.bot, isCancelled, { spare, range: 128, keepAlive: 1 })
+        if (!result) break
+        gathered++
+        extra++
+      }
+      if (extra > 0) this.logger.log(`[colônia] ${this.name} comida em busca larga: +${extra}`)
+    }
+    // Carne crua vale pouco e não regenera vida direito: cozinha antes de guardar.
+    if (!isCancelled()) {
+      for (const item of craft.rawFoods(this.bot)) {
+        if (isCancelled()) break
+        const raw = item.name
+        try {
+          const cooked = await craft.smeltItem(this.bot, raw, Math.min(item.count || 1, 64), isCancelled)
+          if (cooked > 0) this.logger.log(`[colônia] ${this.name} cozinhou ${cooked}x ${craft.smeltResult(raw) || raw}`)
+        } catch {}
+      }
     }
     const deposited = this.storage?.configured()
       ? await this.storage.depositCargo(this.bot).catch((err) => { this.logger.log(`[estoque] ${this.name} não depositou: ${err.message}`); return {} })

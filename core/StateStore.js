@@ -37,6 +37,8 @@ class StateStore {
       storage: null,
       auto: false,
       companionAuto: false,
+      brain: false,
+      brainState: null,
       waypoints: {},
       workers: {},
       project: null,

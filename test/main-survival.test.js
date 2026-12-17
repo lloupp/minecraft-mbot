@@ -88,9 +88,13 @@ test('active flee keeps its path instead of resetting it every 500ms', () => {
 test('follow and flee movements avoid digging, parkour and deep drops', () => {
   const start = source.indexOf('    followMoves = new Movements(bot)')
   const end = source.indexOf('    if (!restoredWorkers)', start)
+  const { applyBaritoneProfile, profileForRole } = require('../lib/baritone-movements')
   const h = vm.createContext({
     bot: { pathfinder: {} },
-    Movements: class { constructor() { this.canDig = true; this.maxDropDown = 4; this.allowParkour = true } }
+    Movements: class { constructor() { this.canDig = true; this.maxDropDown = 4; this.allowParkour = true } },
+    applyBaritoneProfile,
+    profileForRole,
+    console
   })
   vm.runInContext(source.slice(start, end), h)
   assert.equal(h.followMoves.canDig, false)

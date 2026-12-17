@@ -43,6 +43,8 @@ const oreMission = require('./lib/ore-mission')
 const fear = require('./lib/fear-mode')
 const invincible = require('./lib/invincible')
 const pathGuard = require('./lib/path-guard')
+const { applyBaritoneProfile, profileForRole } = require('./lib/baritone-movements')
+const { categorizeStock } = require('./lib/swarm-roles')
 const unstick = require('./lib/unstick')
 const sleepWatch = require('./lib/sleep-watch')
 const resumeTask = require('./lib/resume-task')
@@ -50,6 +52,9 @@ const bedLib = require('./lib/bed')
 const husbandry = require('./lib/husbandry')
 const animalProducts = require('./lib/animalProducts')
 const { Autonomy } = require('./lib/autonomy')
+const routineLib = require('./lib/routine')
+const { Brain, nudgeAfter } = require('./lib/brain')
+const { SensorCache } = require('./lib/sensor-cache')
 const { loadPlugins, startWebViews } = require('./lib/plugins')
 const { createBot } = require('./lib/botFactory')
 const { WorkerController } = require('./core/WorkerController')
@@ -76,7 +81,7 @@ const { getEventLog } = require('./lib/event-log')
 const { StatusServer } = require('./lib/status-server')
 const { RunVerifier } = require('./core/RunVerifier')
 const { startToolApiRuntime } = require('./lib/tool-api-runtime')
-const { describeBot, describeWorkers, ConsoleBuffer } = require('./lib/dashboard-snapshot')
+const { describeBot, describeWorkers, describeSwarmMap, ConsoleBuffer } = require('./lib/dashboard-snapshot')
 const { RequestQueue } = require('./core/RequestQueue')
 const { installFatalHandlers } = require('./lib/fatal-errors')
 
@@ -401,12 +406,8 @@ async function main() {
     const wood = () => client.inventory.items()
       .filter((item) => /_(planks|log|stem)$/.test(item.name))
       .reduce((sum, item) => sum + item.count * (/_planks$/.test(item.name) ? 1 : 4), 0)
-    if (!hasChest() && wood() < 8) {
-      const gotPlanks = await storage.withdrawFirst(client, ['oak_planks', 'spruce_planks', 'birch_planks', 'jungle_planks', 'acacia_planks', 'dark_oak_planks', 'mangrove_planks', 'cherry_planks'], 8).catch(() => null)
-      if (!gotPlanks) {
-        await storage.withdrawFirst(client, ['oak_log', 'spruce_log', 'birch_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log'], 3).catch(() => null)
-      }
-    }
+    // Baú cheio: usa baú/mesa já guardados e pega só a madeira que falta.
+    await storage.ensureChestMaterials(client)
     if (!hasChest() && wood() < 8) {
       console.log(`[estoque] ${client.username} vai cortar madeira para fazer outro baú`)
       if (controller?.fetchWood) await controller.fetchWood(isCancelled, 3)
@@ -446,7 +447,13 @@ async function main() {
         snapshot: () => ({
           profile: { id: serverProfile.id, version: bot.version || serverProfile.version, server: `${CONFIG.host}:${CONFIG.port}` },
           main: describeBot(bot, { role: 'orquestrador', status: bot.entity ? 'conectado' : 'desconectado', mode, task: taskName, owner: ownerName() || null }),
+          brain: brainEnabled ? brain.status() : null,
           workers: describeWorkers(botManager),
+          map: describeSwarmMap(
+            [describeBot(bot, { role: 'orquestrador' }), ...describeWorkers(botManager)],
+            { base: homeProvider(), chest: storage.getPosition() }
+          ),
+          stashCategories: categorizeStock(storage.cachedStock()),
           workerMetrics: botManager.metrics(),
           pathFailures: storage.pathFailures.summary(),
           queue: requestQueue.stats(),
@@ -501,6 +508,8 @@ async function main() {
       storageExtras: storage.getExtras(),
       auto: colony.auto,
       companionAuto: autonomous,
+      brain: Boolean(brainEnabled),
+      brainState: brain.exportState(),
       waypoints: waypointManager.exportState(),
       workers: workerRoleCounts(),
       project: projectManager.exportState(),
@@ -678,6 +687,7 @@ async function main() {
     return { mined, smelted, deposited, chest }
   }
   setInterval(() => {
+    if (routineEnabled || brainEnabled) return // rotina/cérebro decidem quando guardar
     if (ironDepositBusy || ironBatchBusy || !bot.entity || !storage.configured() || sheltered || bot.isSleeping) return
     if (!canAutomaticDeposit({ mode, taskName, pausedFollowing, fleeingUntil, eating, checkingGear, isMoving: Boolean(bot.pathfinder?.isMoving?.()) })) return
     if (Date.now() - lastIronDeposit < 120000) return
@@ -713,7 +723,10 @@ async function main() {
   let resolvedOwner = OWNER
   let fightTarget = null     // mob com quem está lutando
   let fightResume = 'seguir' // modo para voltar depois da luta
-  let autonomous = Boolean(savedState.companionAuto) || process.env.MBOT_COMPANION_AUTOSTART === '1'
+  // Persistido: !cerebro continua ligado após reinícios. MBOT_BRAIN=1 força
+  // autostart mesmo em um estado novo.
+  let brainEnabled = Boolean(savedState.brain) || process.env.MBOT_BRAIN === '1'
+  let autonomous = !brainEnabled && (Boolean(savedState.companionAuto) || process.env.MBOT_COMPANION_AUTOSTART === '1')
   let sheltered = false
   let lastNightTry = 0
   let lastGearCheck = 0
@@ -722,6 +735,28 @@ async function main() {
   let patrolRoute = []
   let patrolVersion = 0
   const autonomy = new Autonomy(bot, { storage })
+  // Rotina diária: ligada só por !rotina. O estado de pausa/fase fica em
+  // memória; reiniciar o bot volta ao comportamento normal (!seguir).
+  let routineEnabled = false
+  let routinePauseUntil = 0
+  let routineLastPhase = null
+  let routineLast = null
+  let routineBedCheckAt = 0
+  let routineBedNearby = false
+  let routineBaseBlockedUntil = 0
+  let routineDepositBlockedUntil = 0
+  // Cérebro central: decide entre resgate, sobrevivência, rotina e progresso.
+  // Os reflexos de segurança continuam fora dele.
+  let brainPauseUntil = 0
+  let brainLastAction = null
+  const brain = new Brain()
+  brain.restoreState(savedState.brainState)
+  const brainSensors = new SensorCache({ ttlMs: 1500 })
+  let brainWatchdogAt = 0
+  let brainLastProgress = Date.now()
+  let brainLastMove = Date.now()
+  let brainLastCompleted = 0
+  let brainLastPosition = null
 
   function ownerName() {
     if (resolvedOwner) return resolvedOwner
@@ -859,6 +894,10 @@ async function main() {
         bot.pathfinder.goto(new goals.GoalNear(x, y, z, radius)),
         timeout
       ])
+      // goto resolve com caminho vazio mesmo sem chegar (bug do pathfinder).
+      const now = bot.entity?.position
+      const left = now ? Math.hypot(now.x - x, now.y - y, now.z - z) : Infinity
+      if (left > radius + 2) throw new Error(`não cheguei ao destino (${Math.round(left)} blocos)`)
       return !isCancelled()
     } finally {
       clearTimeout(timer)
@@ -878,6 +917,10 @@ async function main() {
   }
 
   function cancelTask() {
+    if (taskName && String(taskName).startsWith('resgatar')) {
+      const caller = String(new Error().stack).split('\n')[3]?.trim() || 'desconhecido'
+      console.log(`[resgate] cancelado por ${caller}`)
+    }
     taskId++
     taskName = null
     if (bot.targetDigBlock) bot.stopDigging()
@@ -929,7 +972,7 @@ async function main() {
   // (fuga, !cancelar, outra tarefa). Preserva !ficar, inclusive ao substituir uma
   // tarefa; só retoma seguir se já seguia ou se o chamador pedir explicitamente.
   let taskResumeMode = 'seguir'
-  async function runTask(name, fn, { resume = mode === 'tarefa' ? taskResumeMode : mode === 'ficar' ? 'ficar' : 'seguir' } = {}) {
+  async function runTask(name, fn, { resume = mode === 'tarefa' ? taskResumeMode : mode === 'ficar' ? 'ficar' : 'seguir', autoDeposit = true } = {}) {
     taskResumeMode = resume
     if (!workMoves || !pathGuard.ready(bot)) {
       bot.chat('Ainda estou entrando no mundo; tente de novo em instantes.')
@@ -948,7 +991,7 @@ async function main() {
     }
     if (isCancelled()) return
     const hasCargo = bot.inventory.items().some((item) => item.count > storage.reserveFor(bot, item))
-    if (hasCargo) {
+    if (autoDeposit && hasCargo) {
       try {
         if (!storage.configured()) await autoStorage(isCancelled)
         if (!isCancelled() && storage.configured()) {
@@ -967,7 +1010,7 @@ async function main() {
     else bot.pathfinder.setGoal(null)
   }
 
-  function autonomyStep() {
+  function autonomyStep({ autoDeposit = true, onResult = null } = {}) {
     const goal = autonomy.next()
     if (!goal) return false
     console.log(`[autônomo] meta: ${goal.name}`)
@@ -976,13 +1019,15 @@ async function main() {
         const result = await goal.run(bot, isCancelled)
         if (isCancelled()) return
         autonomy.succeeded(goal)
+        onResult?.(null)
         if (result) console.log(`[autônomo] ${goal.name}: ${result}`)
       } catch (err) {
         if (isCancelled()) return
         autonomy.failed(goal)
+        onResult?.(err)
         throw err
       }
-    })
+    }, { autoDeposit })
     return true
   }
 
@@ -1012,15 +1057,420 @@ async function main() {
     return Boolean(owner) && owner.position.distanceTo(bot.entity.position) <= OWNER_NEAR
   }
 
-  function spendNight() {
+  // ========== ROTINA DIÁRIA ==========
+  // Números que a rotina observa. Nada aqui decide sozinho: a política está em
+  // lib/routine.js e é testada sem servidor.
+  function routineTimeOfDay() {
+    return routineLib.normalizeTimeOfDay(bot.time?.timeOfDay ?? bot.time?.dayTime)
+  }
+
+  function routineCargoCount() {
+    if (!bot.entity) return 0
+    return bot.inventory.items().reduce((sum, item) =>
+      sum + Math.max(0, item.count - storage.reserveFor(bot, item)), 0)
+  }
+
+  function routineBaseInfo() {
+    const entry = waypointOrBase('base')
+    if (!entry) return { known: false, distance: null, entry: null }
+    return {
+      known: true,
+      distance: bot.entity.position.distanceTo(entry.position),
+      entry
+    }
+  }
+
+  function routineLogisticsInfo() {
+    const position = storage.configured() ? storage.getPosition() : null
+    if (!position) return routineBaseInfo()
+    return {
+      known: true,
+      distance: bot.entity.position.distanceTo(position),
+      entry: { position }
+    }
+  }
+
+  function routineHasBed() {
+    if (Date.now() - routineBedCheckAt < 15000) return routineBedNearby
+    routineBedCheckAt = Date.now()
+    try { routineBedNearby = Boolean(night.findBed(bot)) } catch { routineBedNearby = false }
+    return routineBedNearby
+  }
+
+  function routineCount(name) {
+    const item = bot.registry?.itemsByName?.[name]
+    return item ? craft.countItem(bot, item.id) : 0
+  }
+
+  function routineLookAround() {
+    try {
+      const yaw = Math.random() * 2 * Math.PI - Math.PI
+      const pitch = (Math.random() - 0.5) * 0.5
+      bot.look(yaw, pitch, true).catch(() => {})
+    } catch { /* olhar é cosmético */ }
+  }
+
+  function routineWander() {
+    const base = routineBaseInfo()
+    const origin = base.known
+      ? new Vec3(base.entry.position.x, base.entry.position.y, base.entry.position.z)
+      : bot.entity.position.clone()
+    const angle = Math.random() * 2 * Math.PI
+    const radius = 4 + Math.random() * 8
+    const target = origin.offset(Math.cos(angle) * radius, 0, Math.sin(angle) * radius)
+    console.log(`[rotina] rondando até ${Math.round(target.x)}, ${Math.round(target.z)}`)
+    runTask('rondar', async (isCancelled) => {
+      await food.goTo(bot, new goals.GoalXZ(Math.round(target.x), Math.round(target.z)), 30000).catch(() => {})
+      if (!isCancelled()) routineLookAround()
+    }, { resume: 'ficar', autoDeposit: false })
+  }
+
+  function routineReturnBase(onResult = null) {
+    const base = storage.configured() ? routineLogisticsInfo() : routineBaseInfo()
+    if (!base.known) return false
+    const { x, y, z } = base.entry.position
+    console.log(`[rotina] voltando para a base em ${Math.floor(x)}, ${Math.floor(y)}, ${Math.floor(z)}`)
+    runTask('voltar para base', async (isCancelled) => {
+      try {
+        // goToPoint sobe primeiro quando a base está acima (subsolo → superfície).
+        await goToPoint(base.entry.position, isCancelled, 2)
+      } catch (err) {
+        // Sem recuo, o laço escolhia return_base a cada segundo quando o
+        // caminho não existia (visto em jogo: bot no subsolo, base na superfície).
+        if (!isCancelled()) {
+          routineBaseBlockedUntil = Date.now() + 90000
+          console.log(`[rotina] não cheguei à base: ${err.message} (tento em 90s)`)
+          onResult?.(err)
+        }
+        throw err
+      }
+      if (!isCancelled() && routineCargoCount() > 0) {
+        await routineDepositCargo().catch(() => {})
+      }
+      if (!isCancelled()) {
+        routineLookAround()
+        onResult?.(null)
+      }
+    }, { resume: 'ficar', autoDeposit: false })
+    return true
+  }
+
+  // Deposita com recuo próprio: baú cheio não pode virar uma tentativa a cada
+  // tarefa. O chamador decide se a falha interrompe a atividade.
+  async function routineDepositCargo() {
+    if (!storage.configured()) throw new Error('baú do estoque não configurado')
+    let deposited = {}
+    try {
+      deposited = await storage.depositCargo(bot)
+    } catch (err) {
+      routineDepositBlockedUntil = Date.now() + 300000
+      console.log(`[rotina] não guardei a carga: ${err.message} (tento em 5 min)`)
+      throw err
+    }
+    if (!Object.keys(deposited).length && routineCargoCount() > 0) {
+      routineDepositBlockedUntil = Date.now() + 300000
+      console.log('[rotina] baú sem espaço; sigo com a carga por 5 min')
+    }
+    const text = Object.entries(deposited).map(([item, count]) => `${count}x ${item}`).join(', ')
+    if (text) console.log(`[rotina] guardei ${text}`)
+    return deposited
+  }
+
+  function routineDeposit(onResult = null) {
+    runTask('guardar carga', async (isCancelled) => {
+      if (isCancelled()) return
+      try {
+        await routineDepositCargo()
+        onResult?.(null)
+      } catch (err) {
+        onResult?.(err)
+        throw err
+      }
+    }, { resume: 'ficar', autoDeposit: false })
+  }
+
+  function routineCook() {
+    const [raw] = craft.rawFoods(bot)
+    if (!raw) return false
+    runTask('cozinhar', async (isCancelled) => {
+      const done = await craft.smeltItem(bot, raw.name, raw.count, isCancelled)
+      if (done && !isCancelled()) console.log(`[rotina] cozinhei ${done}x ${raw.name}`)
+    }, { resume: 'ficar', autoDeposit: false })
+    return true
+  }
+
+  function routineCraftTorches() {
+    const have = routineCount('torch')
+    if (have >= 16) return false
+    const coal = routineCount('coal') + routineCount('charcoal')
+    const make = Math.min(16 - have, coal * 4)
+    if (make <= 0) return false
+    runTask('fazer tochas', async (isCancelled) => {
+      await craft.craftItem(bot, 'torch', have + make, isCancelled)
+    }, { resume: 'ficar', autoDeposit: false })
+    return true
+  }
+
+  function routineDecisionContext() {
+    return {
+      timeOfDay: routineTimeOfDay(),
+      food: bot.food,
+      health: bot.health,
+      hasFood: food.hasFood(bot),
+      cargo: routineCargoCount(),
+      freeSlots: bot.inventory.emptySlotCount(),
+      storageConfigured: storage.configured(),
+      base: routineLogisticsInfo(),
+      bedNearby: routineHasBed(),
+      workAvailable: Boolean(autonomy.next()),
+      workGoal: autonomy.next()?.name || null,
+      canReturnBase: Date.now() >= routineBaseBlockedUntil,
+      canDeposit: Date.now() >= routineDepositBlockedUntil,
+      rawFood: craft.rawFoods(bot).reduce((sum, item) => sum + item.count, 0),
+      torches: routineCount('torch'),
+      coal: routineCount('coal') + routineCount('charcoal'),
+      threat: brainSensors.read('threat', () => !fear.invulnerable(bot) && Boolean(nearestHostile(FLEE_DISTANCE))),
+      eating
+    }
+  }
+
+  // Executa no máximo uma atividade por vez. Devolve true quando iniciou algo
+  // (ou decidiu esperar de propósito), para o laço principal não sobrepor.
+  function routineStep() {
+    if (!routineEnabled || !bot.entity || mode === 'tarefa') return false
+    if (Date.now() < routinePauseUntil) return false
+
+    const decision = routineLib.decideRoutine({
+      ...routineDecisionContext(),
+      pauseUntil: routinePauseUntil
+    })
+
+    if (decision.phase !== routineLastPhase) {
+      routineLastPhase = decision.phase
+      console.log(`[rotina] fase: ${decision.phaseLabel} (hora ${Math.round(routineTimeOfDay())})`)
+      const line = routineLib.phaseLine(decision.phase)
+      if (line) bot.chat(line)
+    }
+    const changed = !routineLast || routineLast.action !== decision.action || routineLast.reason !== decision.reason
+    routineLast = decision
+    routinePauseUntil = Date.now() + decision.pauseMs
+    if (changed) console.log(`[rotina] ${decision.action}: ${decision.reason}`)
+
+    switch (decision.action) {
+      case 'eat':
+        eatNow()
+        return true
+      case 'sleep':
+      case 'shelter':
+        if (Date.now() - lastNightTry >= NIGHT_RETRY_MS) spendNight()
+        return true
+      case 'return_base':
+        return routineReturnBase()
+      case 'deposit':
+        routineDeposit()
+        return true
+      case 'cook':
+        return routineCook()
+      case 'craft_torches':
+        return routineCraftTorches()
+      case 'work':
+        return autonomyStep({
+          autoDeposit: false,
+          onResult: (err) => err ? brain.failed('work', err) : brain.succeeded('work')
+        })
+      case 'wander':
+        routineWander()
+        return true
+      default:
+        if (Math.random() < 0.25) routineLookAround()
+        return true
+    }
+  }
+
+  function routineStatus() {
+    const phase = routineLib.phaseFor(routineTimeOfDay())
+    const base = routineBaseInfo()
+    const decision = routineLast
+    const next = autonomy.next()
+    const when = decision ? `${decision.action} (${decision.reason})` : 'acordando'
+    return `Rotina ${routineEnabled ? 'ligada' : 'desligada'} | fase ${routineLib.PHASES[phase]} | agora: ${when} | ` +
+      `fome ${bot.food}/20 | mochila ${bot.inventory.emptySlotCount()} slot(s) livre(s) | ` +
+      `base ${base.known ? `${Math.floor(base.distance)}m` : 'não definida'}` +
+      `${next ? ` | próxima meta: ${next.name}` : ''}`
+  }
+
+  function brainInDanger() {
+    const p = bot.entity.position
+    for (const pos of [p, p.offset(0, 1, 0)]) {
+      const block = bot.blockAt(pos)
+      if (block && /(^|_)(lava|fire|magma)(_|$)/.test(block.name)) return true
+    }
+    return false
+  }
+
+  function brainRescue() {
+    const base = routineBaseInfo()
+    const targetY = base.known ? base.entry.position.y : bot.entity.position.y + 48
+    runTask('resgatar: subir para a superfície', async (isCancelled) => {
+      try {
+        const result = await climb.climbOut(bot, targetY, {
+          isCancelled,
+          log: console.log,
+          stepTimeoutMs: 5000,
+          maxStalls: 2,
+          margin: 1,
+          targetXZ: base.known ? { x: base.entry.position.x, z: base.entry.position.z } : null
+        })
+        if (!result.ok && !isCancelled()) {
+          throw new Error(`não consegui subir (fiquei em y=${Math.floor(bot.entity.position.y)}; degraus=${result.steps || 0})`)
+        }
+        if (!isCancelled() && base.known) await goToPoint(base.entry.position, isCancelled, 2)
+        if (!isCancelled()) brain.succeeded('rescue')
+      } catch (err) {
+        if (!isCancelled()) brain.failed('rescue', err)
+        throw err
+      }
+    }, { resume: 'ficar', autoDeposit: false })
+  }
+
+  function brainWatchdog() {
+    const now = Date.now()
+    if (now - brainWatchdogAt < 15000) return false
+    brainWatchdogAt = now
+    const status = brain.status()
+    if (status.completed !== brainLastCompleted) {
+      brainLastCompleted = status.completed
+      brainLastProgress = now
+    }
+    const position = bot.entity.position
+    if (!brainLastPosition || position.distanceTo(brainLastPosition) > 4) {
+      brainLastPosition = position.clone()
+      brainLastMove = now
+    }
+    if (!nudgeAfter(now, brainLastProgress, brainLastMove)) return false
+    console.log('[cérebro] watchdog: sem progresso por 2 min; mudando atividade')
+    brainLastProgress = now
+    brainLastMove = now
+    routineWander()
+    return true
+  }
+
+  function brainStep() {
+    if (!brainEnabled || !bot.entity || mode === 'tarefa' || eating) return false
+    if (Date.now() < brainPauseUntil) return false
+    if (brainWatchdog()) return true
+
+    const context = routineDecisionContext()
+    const routineDecision = routineLib.decideRoutine(context)
+    const base = context.base
+    const decision = brain.decide({
+      health: bot.health,
+      food: bot.food,
+      hasFood: context.hasFood,
+      foodSourceNearby: brainSensors.read('foodSource', () => Boolean(food.findFoodSource(bot))),
+      threat: context.threat,
+      inDanger: brainSensors.read('danger', brainInDanger),
+      inWater: brainSensors.read('water', () => unstick.inWater(bot)),
+      underground: brainSensors.read('underground', () => Boolean(situation.roofAbove(bot, bot.entity.position)) ||
+        Boolean(base.known && base.entry.position.y - bot.entity.position.y > 24)),
+      night: night.isNight(bot),
+      bedNearby: context.bedNearby,
+      botY: bot.entity.position.y,
+      baseY: base.known ? base.entry.position.y : null,
+      base,
+      freeSlots: context.freeSlots,
+      storageConfigured: context.storageConfigured,
+      storageBlocked: !context.canDeposit,
+      workAvailable: context.workAvailable,
+      workGoal: context.workGoal,
+      rawFood: context.rawFood,
+      torches: context.torches,
+      coal: context.coal,
+      ownerNearby: ownerNearby(),
+      routineDecision
+    })
+
+    const changed = brainLastAction !== decision.action
+    brainLastAction = decision.action
+    brain.begin(decision.action)
+    brainPauseUntil = Date.now() + decision.pauseMs
+    if (changed) {
+      console.log(`[cérebro] ${decision.source}/${decision.action}: ${decision.reason}`)
+      eventLog.log('brain_decision', {
+        action: decision.action,
+        branch: decision.branch || null,
+        source: decision.source,
+        confidence: decision.confidence ?? null
+      })
+    }
+
+    switch (decision.action) {
+      case 'rescue':
+        brainRescue()
+        return true
+      case 'eat':
+        eatNow().then((eaten) => eaten ? brain.succeeded('eat') : brain.failed('eat'))
+        return true
+      case 'seek_food':
+        searchFood(true)
+        return true
+      case 'sleep':
+      case 'shelter':
+        if (Date.now() - lastNightTry >= NIGHT_RETRY_MS) {
+          spendNight((err) => err ? brain.failed(decision.action, err) : brain.succeeded(decision.action))
+        }
+        return true
+      case 'return_base':
+        routineReturnBase((err) => err ? brain.failed('return_base', err) : brain.succeeded('return_base'))
+        return true
+      case 'deposit':
+        routineDeposit((err) => err ? brain.failed('deposit', err) : brain.succeeded('deposit'))
+        return true
+      case 'cook':
+        routineCook()
+        return true
+      case 'craft_torches':
+        routineCraftTorches()
+        return true
+      case 'work':
+        return autonomyStep({ autoDeposit: false })
+      case 'follow_owner':
+        if (ownerEntity()) follow()
+        else routineWander()
+        return true
+      case 'wander':
+        routineWander()
+        return true
+      default:
+        // yield_reflex/escape_danger/wait: o reflexo físico ou a pausa cuidam.
+        return true
+    }
+  }
+
+  function brainStatus() {
+    const state = brain.status()
+    const current = state.current
+    return `Cérebro ${brainEnabled ? 'ligado' : 'desligado'} | ` +
+      `${current ? `${current.source}/${current.action}: ${current.reason}` : 'sem decisão'} | ` +
+      `${current?.branch ? `ramo ${current.branch} | ` : ''}` +
+      `falhas ${Object.keys(state.failures).length} | concluídas ${state.completed}`
+  }
+
+  function spendNight(onResult = null) {
     lastNightTry = Date.now()
     runTask('passar a noite', async (isCancelled) => {
-      const how = await night.spendNight(bot, isCancelled, {
-        onShelter: (inside) => { sheltered = inside },
-        say: (text) => bot.chat(text)
-      })
-      if (how && !isCancelled()) {
-        bot.chat(how === 'dormi' ? 'Bom dia! Dormi bem.' : 'Amanheceu, saindo do abrigo.')
+      try {
+        const how = await night.spendNight(bot, isCancelled, {
+          onShelter: (inside) => { sheltered = inside },
+          say: (text) => bot.chat(text)
+        })
+        if (how && !isCancelled()) {
+          bot.chat(how === 'dormi' ? 'Bom dia! Dormi bem.' : 'Amanheceu, saindo do abrigo.')
+          onResult?.(null)
+        }
+      } catch (err) {
+        if (!isCancelled()) onResult?.(err)
+        throw err
       }
     })
   }
@@ -1291,11 +1741,10 @@ async function main() {
     console.log('\n--- Bot ativo! Digite !ajuda no chat ---\n')
 
     followMoves = new Movements(bot)
-    followMoves.canDig = false          // não quebra construções enquanto segue/foge
-    followMoves.allow1by1towers = false
-    followMoves.maxDropDown = 1         // não escolher atalhos descendo ravinas
-    followMoves.allowParkour = false
+    applyBaritoneProfile(followMoves, 'careful') // não quebra construções enquanto segue/foge
     workMoves = new Movements(bot)
+    applyBaritoneProfile(workMoves, profileForRole('explorador')) // superfície (perfil Baritone/MinePilot)
+    console.log('[movimento] perfis baritone: seguir=careful trabalho=surface')
     bot.pathfinder.thinkTimeout = 10000 // caminhos até blocos subterrâneos demoram a calcular
 
     if (!restoredWorkers) {
@@ -1426,11 +1875,11 @@ async function main() {
       if (!warnedNoFood) bot.chat('Estou com fome e não acho comida por perto. Me leve até animais ou plantações, ou me dê comida.')
       warnedNoFood = true
     }
-    if (mode !== 'seguir' || eating) return
+    if ((mode !== 'seguir' && !routineEnabled && !brainEnabled) || eating) return
     // Tarefa do dono cancelada por combate: volta com espera crescente e limite.
     if (resumePendingTask()) return
 
-    if (!fear.invulnerable(bot) && night.isNight(bot) && (autonomous || !ownerNearby()) &&
+    if (!routineEnabled && !brainEnabled && !fear.invulnerable(bot) && night.isNight(bot) && (autonomous || !ownerNearby()) &&
         Date.now() - lastNightTry > NIGHT_RETRY_MS) {
       spendNight()
       return
@@ -1438,7 +1887,17 @@ async function main() {
 
     if (Date.now() - lastGearCheck > GEAR_CHECK_MS) {
       checkGear()
-      if (mode !== 'seguir') return
+      if (mode !== 'seguir' && !routineEnabled && !brainEnabled) return
+    }
+
+    if (brainEnabled) {
+      brainStep()
+      return
+    }
+
+    if (routineEnabled) {
+      routineStep()
+      return
     }
 
     if (autonomous) {
@@ -1474,7 +1933,14 @@ async function main() {
   })
 
   bot.on('error', (err) => {
-    console.error(`Erro de conexão (${err.code || 'desconhecido'}): ${err.message}`)
+    const message = String(err?.message || '')
+    // Servidor modded manda receitas/registros que o protocolo 1.20.1 não
+    // decodifica. O pacote é descartado e o bot segue; não é erro de conexão.
+    if (/Parse error for play\.toClient/.test(message)) {
+      console.warn(`[protocolo] pacote do servidor não decodificado (mod?); seguindo: ${message.slice(0, 160)}`)
+      return
+    }
+    console.error(`Erro de conexão (${err.code || 'desconhecido'}): ${message}`)
     if (err.code === 'ECONNREFUSED') {
       console.error(`Verifique se o mundo está aberto para LAN e se a porta ${CONFIG.port} está correta. Configure outra porta com MINECRAFT_PORT.`)
     }
@@ -2169,7 +2635,17 @@ async function main() {
       bot.chat('Uso: !ir <local>  ex.: !ir mina')
       return
     }
-    const entry = await resolvePlace(name, context.username)
+    // Coordenadas vindas do mapa do painel: !ir -92,-47 ou !ir -92 64 -47
+    const coords = name.trim().match(/^(-?\d+)\s*[, ]\s*(-?\d+)(?:\s*[, ]\s*(-?\d+))?$/)
+    let entry = null
+    if (coords) {
+      const x = Number(coords[1])
+      const z = Number(coords[3] === undefined ? coords[2] : coords[3])
+      const y = Number(coords[3] === undefined ? bot.entity.position.y : coords[2])
+      entry = { name: `${x},${Math.round(y)},${z}`, position: { x, y: Math.round(y), z } }
+    } else {
+      entry = await resolvePlace(name, context.username)
+    }
     if (!entry) return
     try {
       travelTo(entry)
@@ -3367,6 +3843,8 @@ async function main() {
         break
       case '!seguir':
         autonomous = false
+        routineEnabled = false
+        brainEnabled = false
         clearPatrolState()
         persistSoon()
         cancelTask()
@@ -3511,8 +3989,80 @@ async function main() {
         defend(target)
         break
       }
+      case '!cerebro': {
+        const action = String(args[0] || 'on').toLowerCase()
+        if (['off', 'parar', 'desligar'].includes(action)) {
+          brainEnabled = false
+          cancelTask()
+          mode = 'seguir'
+          persistSoon()
+          bot.chat('Cérebro desligado. Voltando a te seguir.')
+          break
+        }
+        if (['status', 'agora'].includes(action)) {
+          bot.chat(brainStatus())
+          break
+        }
+        if (!['on', 'ligar', 'auto'].includes(action)) {
+          bot.chat('Uso: !cerebro [on|off|status].')
+          break
+        }
+        brainEnabled = true
+        routineEnabled = false
+        autonomous = false
+        clearPatrolState()
+        cancelTask()
+        mode = 'ficar'
+        brainPauseUntil = Date.now() + 1200
+        brainLastProgress = Date.now()
+        brainLastMove = Date.now()
+        brainLastAction = null
+        persistSoon()
+        if (!waypointOrBase('base') && !setBaseHere()) {
+          bot.chat('Sem base definida; o cérebro vai priorizar sobrevivência e resgate.')
+        }
+        console.log('[cérebro] ligado')
+        bot.chat(`Cérebro ligado! ${brainStatus()}`)
+        break
+      }
+      case '!rotina': {
+        const action = String(args[0] || 'on').toLowerCase()
+        if (['off', 'parar', 'desligar'].includes(action)) {
+          routineEnabled = false
+          cancelTask()
+          mode = 'seguir'
+          persistSoon()
+          bot.chat('Rotina desligada. Voltando a te seguir.')
+          break
+        }
+        if (['status', 'agora'].includes(action)) {
+          bot.chat(routineStatus())
+          break
+        }
+        // Liga (ou religa) a rotina diária. Qualquer !rotina sem argumento
+        // também liga, para o comando ser curto no chat.
+        routineEnabled = true
+        brainEnabled = false
+        autonomous = false
+        clearPatrolState()
+        cancelTask()
+        mode = 'ficar'
+        routinePauseUntil = Date.now() + 1200
+        routineBaseBlockedUntil = 0
+        routineDepositBlockedUntil = 0
+        routineLastPhase = routineLib.phaseFor(routineTimeOfDay())
+        persistSoon()
+        if (!waypointOrBase('base') && !setBaseHere()) {
+          bot.chat('Sem base definida: de dia eu trabalho e à noite improviso abrigo.')
+        }
+        console.log(`[rotina] ligada na fase ${routineLastPhase}`)
+        bot.chat(`Rotina ligada! ${routineStatus()}`)
+        break
+      }
       case '!autonomo':
       case '!autônomo':
+        routineEnabled = false
+        brainEnabled = false
         clearPatrolState()
         if (args[0] === 'off' || args[0] === 'parar') {
           autonomous = false
@@ -3536,6 +4086,8 @@ async function main() {
         break
       case '!ficar':
         autonomous = false
+        routineEnabled = false
+        brainEnabled = false
         clearPatrolState()
         setResumeTask(null)
         cancelTask()
@@ -3544,6 +4096,8 @@ async function main() {
         break
       case '!cancelar':
         autonomous = false
+        routineEnabled = false
+        brainEnabled = false
         clearPatrolState()
         setResumeTask(null)
         cancelTask()
@@ -3608,7 +4162,7 @@ async function main() {
         break
       case '!ajuda':
         bot.chat('Memória: !lembrar <nome> aqui, !lembrar <chave> = <valor>, !esquecer <nome>, !memoria [tipo], !onde <coisa>')
-        bot.chat('Comandos: !seguir, !ficar, !autonomo [off], !metas, !local, !ir, !voltar, !patrulha, !explorar, !enviar, !animais, !curral, !capturar, !reproduzir, !manejo, !produto, !tosquiar, !servidor, !minerar, !fabricar, !cozinhar, !atacar, !comer, !comida, !cama, !dormir, !ferro [qtd], !lapis [qtd], !dar <item> [qtd] [mao], !trigo [qtd], !pao [qtd], !guardar [item] [qtd], !bau, !bolos, !sair, !minerios [qtd], !ver, !ondeestou, !status, !pos, !cancelar, !parar')
+        bot.chat('Comandos: !seguir, !ficar, !cerebro [off|status], !rotina [off|status], !autonomo [off], !metas, !local, !ir, !voltar, !patrulha, !explorar, !enviar, !animais, !curral, !capturar, !reproduzir, !manejo, !produto, !tosquiar, !servidor, !minerar, !fabricar, !cozinhar, !atacar, !comer, !comida, !cama, !dormir, !ferro [qtd], !lapis [qtd], !dar <item> [qtd] [mao], !trigo [qtd], !pao [qtd], !guardar [item] [qtd], !bau, !bolos, !sair, !minerios [qtd], !ver, !ondeestou, !status, !pos, !cancelar, !parar')
         bot.chat('Colônia: !base aqui, !estoque aqui, !projeto <casa|fazenda|mina|vila>, !projeto planta <nome>, !projeto status, !smoke, !colonia auto, !colonia necessidades, !bot, !bots, !ordem, !abastecer, !construir <casa|fazenda|mina|curral|planta>, !plantas, !todos voltar, !tarefas')
         bot.chat('Auditoria: !verify, !events [n], !freeze [nome], !status server')
         break

@@ -104,6 +104,8 @@ Para funcionalidade completa (movimentação, blocos, inventário), aguarde `min
 |---|---|
 | `!seguir` | Segue o dono (padrão ao entrar) |
 | `!ficar` | Fica parado onde está |
+| `!cerebro [off\|status]` | Liga o cérebro central: percebe, prioriza resgate/sobrevivência/rotina/progresso e aprende com falhas |
+| `!rotina [off\|status]` | Liga a rotina diária: trabalha de dia, volta para a base ao anoitecer e dorme/abriga à noite |
 | `!minerar <bloco> [qtd]` | Minera blocos próximos, ex.: `!minerar oak_log 5` |
 | `!fabricar <item> [qtd]` | Fabrica o item, coletando madeira/pedra e fazendo a mesa se precisar, ex.: `!fabricar wooden_pickaxe` |
 | `!cozinhar [item] [qtd]` | Sem item: cozinha a comida crua. Com item: usa a fornalha, ex.: `!cozinhar raw_iron` |
@@ -529,6 +531,24 @@ marcar projeto concluído
 As casas podem usar uma combinação de cobblestone, stone, deepslate, planks e dirt disponíveis no estoque; não é mais necessário ter 23 blocos do mesmo tipo.
 
 
+### Movimento Baritone, papéis do enxame e mapa
+
+Inspirado no [minepilot](https://github.com/lunarjjo/minepilot) e no enxame do
+[JesseRWeigel](https://github.com/JesseRWeigel/mineflayer-chatgpt):
+
+- `lib/baritone-movements.js`: perfis de movimento sobre o pathfinder —
+  `careful` (seguir/fugir: não cava), `surface` (andar natural), `tunnel`
+  (minerador: cavar sai barato) e `bridge` (construtor: colocar andaime sai
+  barato). Custo de cavar/colocar vem daí, como as penalidades do Baritone.
+- `lib/swarm-roles.js`: coleira territorial por papel (explorador 500,
+  guarda 300, minerador 250, resto 100–150 blocos da base; worker ocioso
+  fora da coleira volta sozinho), baú categorizado
+  (`food/wood/fuel/iron/building/tools/other`) e a melhor armadura que o
+  worker já tem vestida automaticamente.
+- Painel (`http://127.0.0.1:3006/dashboard`): mapa 2D do enxame com a
+  posição de todos os bots; clicar no mapa manda o bot principal até lá
+  (`!ir x,z`, aceita coordenadas além de lugares nomeados).
+
 ## Persistência da colônia
 
 Base, estoque, modo automático, quantidade de workers por profissão e projeto atual são salvos localmente em:
@@ -768,6 +788,62 @@ Periodicamente o EduardoBot:
 - mantém combate/fuga como reflexos de maior prioridade.
 
 O estado de `!autonomo` é persistido junto com base, estoque, workers e projetos.
+
+## Cérebro central
+
+`!cerebro` liga uma camada de decisão que arbitra entre segurança, resgate,
+sobrevivência, noite, estoque, rotina, progressão e companhia:
+
+```text
+!cerebro
+!cerebro status
+!cerebro off
+```
+
+Ele é determinístico (sem LLM e sem aleatoriedade na decisão), usa uma rede de
+sensores/drives/ações com inibições e ramos, pausas humanas e backoff, e aparece
+no painel em `brain`. O estado fica persistido: depois de ligado, continua após
+reinícios (`MBOT_BRAIN=1` força autostart em estado novo). Rotina, autonomia e
+cérebro são mutuamente exclusivos. O resgate inclui escada manual segura para
+sair de água/cavernas quando o pathfinder falha. Detalhes em `docs/CEREBRO.md`.
+
+Histórico completo de implementação, bugs e evidências:
+`docs/HISTORICO_IMPLEMENTACAO.md`.
+
+## Rotina diária
+
+`!rotina` liga uma rotina de dia inteiro no bot principal: em vez de perseguir
+metas o tempo todo, ele segue o relógio do jogo.
+
+```text
+!rotina          # liga a rotina (define a base atual se ainda não houver)
+!rotina status   # fase, atividade atual, fome, carga e próxima meta
+!rotina off      # desliga e volta a seguir o dono
+```
+
+| Fase | O que ele faz |
+|---|---|
+| amanhecer | come se estiver com fome e começa o trabalho do dia |
+| manhã/tarde | progressão: comida, madeira, ferramentas, carvão/tochas, ferro e equipamento |
+| tarde distante ou carga cheia | volta para a base |
+| anoitecer | guarda a carga, cozinha comida crua, faz tochas e descansa |
+| noite | dorme se houver cama; sem cama, cava um abrigo e espera amanhecer |
+
+Comportamento natural: pausas curtas entre ações, olhar ao redor quando está à
+toa, fala curta nas transições de fase e caminhada normal (sem teleporte). O
+combate/fuga continua sendo reflexo de maior prioridade: enquanto há ameaça
+perto, a rotina não inicia nada novo.
+
+Regras práticas:
+
+- A rotina não é persistida: reiniciar o bot volta ao padrão `!seguir`.
+- Comandos explícitos como `!ficar`, `!seguir`, `!cancelar` e `!autonomo`
+  desligam a rotina.
+- Sem base definida, `!rotina` tenta definir a posição atual como base. Se não
+  for possível, ele trabalha de dia e improvisa abrigo à noite.
+- Sem baú configurado ele não guarda carga; use `!estoque aqui` antes.
+- `MBOT_ROUTINE_*` não existe de propósito: os limites ficam em
+  `lib/routine.js` e são cobertos por `test/routine.test.js`.
 
 
 ## Locais, navegação e patrulha

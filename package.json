@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "start": "node scripts/run-project.js start",
+    "mcp": "node scripts/mbot-mcp.js",
     "sempre": "while true; do node index.js && break; echo 'Reconectando em 15s...'; sleep 15; done",
     "check": "node scripts/run-project.js check",
     "test": "node scripts/run-project.js test",
